@@ -1,0 +1,17 @@
+{
+  "publicOrigin": "https://console.example.com",
+  "listenHost": "127.0.0.1",
+  "listenPort": 8080,
+  "sessionSeconds": 900,
+  "maxSessions": 100,
+  "maxSessionsPerService": 2,
+  "maxReplayEntries": 10000,
+  "servers": {
+    "1": {
+      "url": "https://pve.example.com:8006",
+      "nodes": ["pve1"],
+      "tokenEnv": "PVE_CONSOLE_TOKEN_1",
+      "caFile": "/etc/whmcs-console/pve-root-ca.pem"
+    }
+  }
+}

@@ -129,7 +129,7 @@
 
 {if $errorMessage}
     <div class="alert alert-danger">
-        <strong>Error:</strong> {$errorMessage}
+        <strong>Error:</strong> {$errorMessage|escape:'html'}
     </div>
 {else}
 
@@ -157,7 +157,7 @@
             </div>
             <div class="pve-stat-card">
                 <div class="pve-stat-label">Primary IP</div>
-                <div class="pve-stat-value ip">{$publicIP}</div>
+                <div class="pve-stat-value ip">{$publicIP|escape:'html'}</div>
             </div>
         </div>
     </div>
@@ -189,30 +189,38 @@
     <div class="pve-panel">
         <div class="pve-panel-title">Quick Actions</div>
         <div class="pve-btn-row">
-            <a href="clientarea.php?action=productdetails&id={$serviceid}&modop=custom&a=Start"
-               class="pve-btn pve-btn-start" onclick="return confirm('Start this VM?');">
-                <i class="fas fa-play"></i> Start
-            </a>
-            <a href="clientarea.php?action=productdetails&id={$serviceid}&modop=custom&a=Stop"
-               class="pve-btn pve-btn-stop" onclick="return confirm('Stop this VM?');">
-                <i class="fas fa-stop"></i> Stop
-            </a>
-            <a href="clientarea.php?action=productdetails&id={$serviceid}&modop=custom&a=Reboot"
-               class="pve-btn pve-btn-reboot" onclick="return confirm('Reboot this VM?');">
-                <i class="fas fa-sync-alt"></i> Reboot
-            </a>
+            <form method="post" action="clientarea.php?action=productdetails&amp;id={$serviceid|intval}&amp;modop=custom&amp;a=Start" onsubmit="return confirm('Start this VM?');">
+                <input type="hidden" name="token" value="{$token|escape:'html'}">
+                <input type="hidden" name="proxmox_token" value="{$proxmoxCsrf|escape:'html'}">
+                <button type="submit" class="pve-btn pve-btn-start"><i class="fas fa-play"></i> Start</button>
+            </form>
+            <form method="post" action="clientarea.php?action=productdetails&amp;id={$serviceid|intval}&amp;modop=custom&amp;a=Stop" onsubmit="return confirm('Stop this VM?');">
+                <input type="hidden" name="token" value="{$token|escape:'html'}">
+                <input type="hidden" name="proxmox_token" value="{$proxmoxCsrf|escape:'html'}">
+                <button type="submit" class="pve-btn pve-btn-stop"><i class="fas fa-stop"></i> Stop</button>
+            </form>
+            <form method="post" action="clientarea.php?action=productdetails&amp;id={$serviceid|intval}&amp;modop=custom&amp;a=Reboot" onsubmit="return confirm('Reboot this VM?');">
+                <input type="hidden" name="token" value="{$token|escape:'html'}">
+                <input type="hidden" name="proxmox_token" value="{$proxmoxCsrf|escape:'html'}">
+                <button type="submit" class="pve-btn pve-btn-reboot"><i class="fas fa-sync-alt"></i> Reboot</button>
+            </form>
             {if $consoleEnabled}
-            <a href="clientarea.php?action=productdetails&id={$serviceid}&modop=custom&a=Console"
-               class="pve-btn pve-btn-console"
-               onclick="window.open(this.href, 'pve_console', 'width=1024,height=768,resizable=yes,scrollbars=no'); return false;">
-                <i class="fas fa-desktop"></i> Console
-            </a>
+            <form method="post" action="clientarea.php?action=productdetails&amp;id={$serviceid|intval}&amp;modop=custom&amp;a=Console" target="_blank" rel="noopener noreferrer">
+                <input type="hidden" name="token" value="{$token|escape:'html'}">
+                <input type="hidden" name="proxmox_token" value="{$proxmoxCsrf|escape:'html'}">
+                <button type="submit" class="pve-btn pve-btn-console"><i class="fas fa-desktop"></i> Console</button>
+            </form>
             {/if}
+            <form method="post" action="clientarea.php?action=productdetails&amp;id={$serviceid|intval}&amp;modop=custom&amp;a=Reinstall" onsubmit="return confirm('Reinstall deletes all data on this VPS. Continue?');">
+                <input type="hidden" name="token" value="{$token|escape:'html'}">
+                <input type="hidden" name="proxmox_token" value="{$proxmoxCsrf|escape:'html'}">
+                <button type="submit" class="pve-btn pve-btn-stop"><i class="fas fa-redo"></i> Reinstall</button>
+            </form>
         </div>
     </div>
 
     {* ── Chart.js ── *}
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+    <script src="modules/servers/proxmox_custom/assets/chart.umd.min.js"></script>
     <script>
     document.addEventListener("DOMContentLoaded", function() {
         try {

@@ -1,0 +1,10 @@
+{
+  "package": "chart.js",
+  "version": "4.5.1",
+  "source": "https://registry.npmjs.org/chart.js/-/chart.js-4.5.1.tgz",
+  "integrity": "sha512-GIjfiT9dbmHRiYi6Nl2yFCq7kkwdkp1W/lp2J99rX0yo9tgJGn3lKQATztIjb5tVtevcBtIdICNWqlq5+E8/Pw==",
+  "files": {
+    "chart.umd.min.js": "48444a82d4edcb5bec0f1965faacdde18d9c17db3063d042abada2f705c9f54a",
+    "Chart-LICENSE.md": "41a84aa2caba645f966a18d9c2056b73e6d3a81d80bc0046bc0011a2634d4cce"
+  }
+}

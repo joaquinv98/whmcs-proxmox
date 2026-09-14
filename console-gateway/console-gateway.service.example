@@ -1,0 +1,32 @@
+[Unit]
+Description=WHMCS Proxmox console-only gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=whmcs-console
+Group=whmcs-console
+WorkingDirectory=/opt/whmcs-console
+Environment=GATEWAY_CONFIG=/etc/whmcs-console/config.json
+EnvironmentFile=/etc/whmcs-console/secrets.env
+ExecStart=/usr/bin/node /opt/whmcs-console/server.mjs
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+UMask=0077
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+* text=auto eol=lf
+*.php text eol=lf
+*.tpl text eol=lf
+*.html text eol=lf
+*.mjs text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.sql text eol=lf
+*.md text eol=lf
+*.png binary
+console-gateway/public/novnc/** -text -whitespace linguist-vendored
+assets/chart.umd.min.js -text linguist-vendored
+integrations/*.patch -whitespace

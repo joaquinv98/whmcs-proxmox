@@ -1,0 +1,9 @@
+.env
+*.env
+config.local.json
+*.zip
+node_modules/
+*.bak
+*.bak-*
+*.log
+secrets/

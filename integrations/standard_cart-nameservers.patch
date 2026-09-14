@@ -1,0 +1,21 @@
+--- a/templates/orderforms/standard_cart/configureproduct.tpl
++++ b/templates/orderforms/standard_cart/configureproduct.tpl
+@@ -132,6 +132,10 @@
+                                     </div>
+                                 </div>
+ 
++                                {if $proxmoxHideNameServers|default:false}
++                                    <input type="hidden" name="ns1prefix" value="ns1">
++                                    <input type="hidden" name="ns2prefix" value="ns2">
++                                {else}
+                                 <div class="row">
+                                     <div class="col-sm-6">
+                                         <div class="form-group">
+@@ -146,6 +150,7 @@
+                                         </div>
+                                     </div>
+                                 </div>
++                                {/if}
+ 
+                             </div>
+                         {/if}

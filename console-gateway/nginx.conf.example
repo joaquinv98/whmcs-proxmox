@@ -1,0 +1,48 @@
+# Dedicated origin. Include inside nginx's http {} context. Substitute hostname and certificate paths.
+limit_req_zone $binary_remote_addr zone=console_launch:10m rate=10r/m;
+limit_conn_zone $binary_remote_addr zone=console_conn:10m;
+
+server {
+    listen 443 ssl;
+    server_name console.example.com;
+    ssl_certificate /etc/letsencrypt/live/console.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/console.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    client_max_body_size 8k;
+    client_body_timeout 10s;
+    # Deliberately no URL/header/body logging on this dedicated console origin.
+    access_log off;
+    error_log /dev/null crit;
+
+    location = /api/launch {
+        limit_req zone=console_launch burst=3 nodelay;
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+    }
+    location = /api/revoke {
+        # Add `allow WHMCS_SERVER_IP; deny all;` for your WHMCS backend as defense in depth.
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+    }
+    location ~ "^/ws/[a-f0-9]{32}$" {
+        limit_conn console_conn 10;
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_read_timeout 910s;
+        proxy_send_timeout 910s;
+    }
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+    }
+}

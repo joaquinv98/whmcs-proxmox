@@ -6,9 +6,15 @@ if (!defined("WHMCS")) {
 
 // Use WHMCS's database facade
 use WHMCS\Database\Capsule;
+require_once __DIR__ . '/api.php';
+require_once __DIR__ . '/access.php';
+require_once __DIR__ . '/lifecycle.php';
     // Import necessary classes
     use WHMCS\ClientArea;
 
+// Hooks may load this entrypoint before WHMCS includes it again for a service.
+// Keep declarations conditional so repeated includes cannot redeclare callbacks.
+if (!function_exists('proxmox_custom_MetaData')) {
 function proxmox_custom_MetaData()
 {
     return [
@@ -50,6 +56,7 @@ function proxmox_custom_ConfigOptions()
             'Type' => 'dropdown',
             'Options' => [
                 '2048' => '2 GB',
+                '3072' => '3 GB',
                 '4096' => '4 GB',
                 '8192' => '8 GB',
                 '16384' => '16 GB',
@@ -101,574 +108,45 @@ function proxmox_custom_ConfigOptions()
             'Default' => '',
             'Description' => 'Optional. Prefix of the cluster.fw security group applied to each VM, as &lt;prefix&gt;&lt;bridge&gt; (e.g. "vps-" + "vlan10" = group "vps-vlan10"). The group must already exist in cluster.fw. Leave empty to skip network isolation.',
         ],
+        'OSMinimumPolicy' => [
+            'Type' => 'text', 'Size' => '80', 'Default' => '',
+            'Description' => 'Opt-in JSON minima for new orders, creates and reinstalls. Example with illustrative template ID 100: {&quot;100&quot;:{&quot;cpu&quot;:2,&quot;ramMB&quot;:3072,&quot;diskGB&quot;:20}}. Empty adds no OS-specific minimum; actual template disk size is always enforced.',
+        ],
+        'ConsolePool' => [
+            'Type' => 'text', 'Size' => '30', 'Default' => '',
+            'Description' => 'Existing Proxmox VM pool for console-only broker ACLs. New clones join this pool. Leave empty only when console ACLs are maintained separately.',
+        ],
     ];
 }
 
 function proxmox_custom_TestConnection(array $params)
 {
-    $hostname       = $params['serverhostname'];
-    $apiTokenID     = $params['serverusername'];
-    $apiTokenSecret = $params['serverpassword'];
-
-    if (!preg_match("~^https?://~i", $hostname)) {
-         $hostname = "https://" . $hostname;
-    }
-
-    $url = rtrim($hostname, '/') . "/api2/json/version";
-
     try {
-        $headers = [
-            "Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}",
-        ];
-
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_TIMEOUT        => 20,
-            CURLOPT_SSL_VERIFYPEER => false, // NOT recommended for production.
-            CURLOPT_SSL_VERIFYHOST => false, // NOT recommended for production.
-            CURLOPT_HTTPHEADER     => $headers,
-        ]);
-
-        $response  = curl_exec($ch);
-        $curlError = curl_error($ch);
-        $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-
-        if ($response === false) {
-            logModuleCall(
-                'proxmox_custom',
-                __FUNCTION__,
-                ['URL' => $url, 'TokenID' => $apiTokenID, 'Secret' => '***'],
-                ['cURL Error' => $curlError],
-                null
-            );
-            return ['error' => 'Connection failed. cURL Error: ' . $curlError];
-        }
-
-        $data = json_decode($response, true);
-
-        if ($httpCode >= 200 && $httpCode < 300) {
-            if (isset($data['data']['version'])) {
-                $version = $data['data']['version'];
-                $release = isset($data['data']['release']) ? $data['data']['release'] : 'N/A';
-                return [
-                    'success' => true,
-                    'message' => "Connection Successful! Proxmox VE {$version} ({$release}) detected.",
-                ];
-            } else {
-                logModuleCall(
-                    'proxmox_custom',
-                    __FUNCTION__,
-                    ['URL' => $url, 'TokenID' => $apiTokenID, 'Secret' => '***'],
-                    ['HTTP Code' => $httpCode, 'Response' => $response],
-                    'Unexpected response format from Proxmox API /version endpoint.'
-                );
-                return ['error' => 'Connection successful, but failed to parse version information. Check Module Log.'];
-            }
-        } elseif ($httpCode == 401) {
-            return ['error' => 'Authentication failed. Check API Token ID and Secret. (HTTP 401 Unauthorized)'];
-        } else {
-            $errorMessage = "Connection failed with HTTP Status Code: {$httpCode}.";
-             if (is_array($data) && isset($data['message'])) {
-                 $errorMessage .= " API Message: " . $data['message'];
-             } elseif (!empty($response)) {
-                 $errorMessage .= " Raw Response: " . (strlen($response) > 150 ? substr($response, 0, 150) . '...' : $response);
-             }
-             logModuleCall(
-                 'proxmox_custom',
-                 __FUNCTION__,
-                 ['URL' => $url, 'TokenID' => $apiTokenID, 'Secret' => '***'],
-                 ['HTTP Code' => $httpCode, 'Response' => $response],
-                 $errorMessage
-             );
-            return ['error' => $errorMessage];
-        }
-
-    } catch (Exception $e) {
-        logModuleCall(
-            'proxmox_custom',
-            __FUNCTION__,
-            ['URL' => $url, 'TokenID' => $apiTokenID, 'Secret' => '***'],
-            $e->getMessage(),
-            $e->getTraceAsString()
-        );
-        return ['error' => 'An unexpected error occurred: ' . $e->getMessage()];
-    }
+        proxmox_custom_apiRequest($params['serverhostname'], $params['serverusername'], $params['serverpassword'], 'GET', '/cluster/resources', ['type'=>'vm'], 20);
+        return ['success'=>true];
+    } catch (Throwable $e) { return ['success'=>false, 'error'=>$e->getMessage()]; }
 }
 
 function proxmox_custom_CreateAccount(array $params)
 {
-    // No need to set a long time limit - we return quickly now
-    $serviceId      = $params['serviceid'];
-    $serverId       = $params['serverid'];
-    $serverHostname = $params['serverhostname'];
-    $apiTokenID     = $params['serverusername'];
-    $apiTokenSecret = $params['serverpassword'];
-    $node           = $params['configoption2'];
-    $password       = $params['password'];
-    $userId         = $params['userid'];
-
-    $cpuCores     = proxmox_custom_GetOption($params, 'CPUCores', 1);
-    $ramGB        = proxmox_custom_GetOption($params, 'RAM', 1);
-    $diskSizeGB   = proxmox_custom_GetOption($params, 'DiskSize', 20);
-    $networkSpeed = proxmox_custom_GetOption($params, 'NetworkSpeed', '100');
-    $templateId   = proxmox_custom_GetOption($params, 'TemplateID', '101');
-    $isolationGroupPrefix = proxmox_custom_GetOption($params, 'IsolationGroupPrefix', '');
-
-    // Optional hints used by reinstall flow to keep the same network identity.
-    $preferredMac       = isset($params['__preferredMac']) ? trim((string) $params['__preferredMac']) : '';
-    $preferredIP        = isset($params['__preferredIP']) ? trim((string) $params['__preferredIP']) : '';
-    $strictPreferredMac = !empty($params['__strictPreferredMac']);
-
-    $ramMB = $ramGB * 1024;
-    $vmName = 'vm' . $serviceId;
-
-    try {
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Starting account creation (synchronous)', null, null);
-
-        // 1. Use Service ID as VMID - prefix with "9" if under 100 (Proxmox requires VMID >= 100)
-        $newVMID = ($serviceId < 100) ? (int)('9' . $serviceId) : $serviceId;
-        if (proxmox_custom_vmidExists($serverHostname, $apiTokenID, $apiTokenSecret, $newVMID)) {
-            throw new Exception("VMID {$newVMID} (Service ID) already exists in Proxmox. Cannot provision.");
-        }
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Using Service ID as VMID', ['newVMID' => $newVMID], null);
-
-        // 2. Clone VM (synchronous - waits for completion)
-        proxmox_custom_cloneVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $templateId, $newVMID, $vmName);
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Clone completed', ['templateId' => $templateId, 'newVMID' => $newVMID], null);
-
-        // 3. Save VM details so WHMCS tracks the VMID
-        proxmox_custom_saveVMDetails($serviceId, $newVMID);
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Saved VM Details', ['serviceId' => $serviceId, 'newVMID' => $newVMID], null);
-
-        // 4. Stop VM (cloned VMs may already be stopped, handle gracefully)
-        try {
-            $vmStatus = proxmox_custom_getVMStatus($serverHostname, $apiTokenID, $apiTokenSecret, $node, $newVMID);
-            if (!isset($vmStatus['status']) || $vmStatus['status'] !== 'stopped') {
-                proxmox_custom_stopVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $newVMID);
-            }
-            logModuleCall('proxmox_custom', __FUNCTION__, 'VM stopped/already stopped', ['vmid' => $newVMID], null);
-        } catch (Exception $e) {
-            logModuleCall('proxmox_custom', __FUNCTION__, 'Stop VM non-fatal', $e->getMessage(), null);
-        }
-
-        // 5. Create Proxmox user with a random internal password
-        //    (client never sees this - console auto-login handles auth)
-        $proxmoxUserID = 'client' . $userId . '@pve';
-        $pvePassword = bin2hex(random_bytes(16));
-
-        $userExists = proxmox_custom_userExists($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID);
-        if (!$userExists) {
-            proxmox_custom_createUser($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $pvePassword);
-            logModuleCall('proxmox_custom', __FUNCTION__, 'Created Proxmox user', ['proxmoxUserID' => $proxmoxUserID], null);
-        } else {
-            proxmox_custom_changeUserPassword($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $pvePassword);
-        }
-        proxmox_custom_savePVEPassword($serviceId, $pvePassword);
-
-        // 6. Assign permissions to the user for the VM
-        $path   = "/vms/{$newVMID}";
-        $roleid = 'PVEVMUser';
-        proxmox_custom_assignPermissions($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $path, $roleid);
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Assigned Permissions', ['proxmoxUserID' => $proxmoxUserID], null);
-
-        // 7. Reserve MAC address, Public IP, Bridge, MTU and Private IP
-        list($macAddress, $publicIP, $bridge, $mtu, $privateIP) = proxmox_custom_getAvailableMAC(
-            $serverId,
-            $serverHostname,
-            $apiTokenID,
-            $apiTokenSecret,
-            $node,
-            $preferredMac,
-            $strictPreferredMac,
-            $preferredIP,
-            $serviceId
-        );
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Reserved Network Details', ['macAddress' => $macAddress, 'publicIP' => $publicIP, 'bridge' => $bridge, 'mtu' => $mtu, 'privateIP' => $privateIP], null);
-
-        // 8. Save Dedicated IP and service details
-        $hostnameSuffix = proxmox_custom_GetOption($params, 'HostnameSuffix', '.vps.example.com');
-        if (!empty($publicIP)) {
-            proxmox_custom_saveDedicatedIP($serviceId, $publicIP);
-            proxmox_custom_updateServiceDetails($serviceId, $userId, $publicIP, $hostnameSuffix);
-            logModuleCall('proxmox_custom', __FUNCTION__, 'Saved IP and service details', ['publicIP' => $publicIP], null);
-        }
-
-        // 9. Resize disk
-        $baseDiskSize = 10;
-        $increaseSize = $diskSizeGB - $baseDiskSize;
-        if ($increaseSize > 0) {
-            try {
-                proxmox_custom_resizeDisk($serverHostname, $apiTokenID, $apiTokenSecret, $node, $newVMID, 'scsi0', $increaseSize);
-                logModuleCall('proxmox_custom', __FUNCTION__, 'Disk resized', ['increaseSize' => $increaseSize], null);
-            } catch (Exception $e) {
-                logModuleCall('proxmox_custom', __FUNCTION__, 'Disk resize failed (non-fatal)', $e->getMessage(), null);
-            }
-        }
-
-        // 10. Configure VM (CPU, RAM, cloud-init, network)
-        proxmox_custom_configureVM(
-            $serverHostname, $apiTokenID, $apiTokenSecret, $node, $newVMID,
-            $cpuCores, $ramMB, $userId, $password,
-            $macAddress, $bridge, $mtu, $privateIP, $isolationGroupPrefix
-        );
-        logModuleCall('proxmox_custom', __FUNCTION__, 'VM configured', ['vmid' => $newVMID], null);
-
-        // 11. Set network speed
-        proxmox_custom_setNetworkSpeed($serverHostname, $apiTokenID, $apiTokenSecret, $node, $newVMID, $networkSpeed);
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Network speed set', ['networkSpeed' => $networkSpeed], null);
-
-        // 12. Start VM
-        proxmox_custom_startVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $newVMID);
-        logModuleCall('proxmox_custom', __FUNCTION__, 'VM started. Provisioning complete!', ['vmid' => $newVMID], null);
-
-        return 'success';
-
-    } catch (Exception $e) {
-        logModuleCall('proxmox_custom', __FUNCTION__, ['serviceid' => $serviceId, 'apiTokenSecret' => '***', 'password' => '***'], $e->getMessage(), $e->getTraceAsString());
-        return 'Error: ' . $e->getMessage();
-    }
+    return proxmox_custom_serviceAction($params, 'CreateAccount');
 }
 
 function proxmox_custom_SuspendAccount(array $params)
 {
-    $serviceId      = $params['serviceid'];
-    $serverHostname = $params['serverhostname'];
-    $apiTokenID     = $params['serverusername'];
-    $apiTokenSecret = $params['serverpassword'];
-    $nodeConfigured = $params['configoption2'];
-    $roleid = 'PVEVMUser';
-
-    $vmid = proxmox_custom_getVMID($serviceId);
-    $node = proxmox_custom_resolveVMNode($serverHostname, $apiTokenID, $apiTokenSecret, $vmid, $nodeConfigured);
-
-    $userId        = $params['userid'];
-    $proxmoxUserID = 'client' . $userId . '@pve';
-
-    try {
-        // This function now waits for the task to complete
-        proxmox_custom_stopVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
-
-        $path = "/vms/{$vmid}";
-        proxmox_custom_removePermissions($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $path, $roleid);
-
-        return 'success';
-    } catch (Exception $e) {
-        logModuleCall('proxmox_custom', __FUNCTION__, ['serviceid' => $serviceId], $e->getMessage(), $e->getTraceAsString());
-        return 'Error: ' . $e->getMessage();
-    }
+    return proxmox_custom_serviceAction($params, 'SuspendAccount');
 }
 
 function proxmox_custom_UnsuspendAccount(array $params)
 {
-    $serviceId      = $params['serviceid'];
-    $serverHostname = $params['serverhostname'];
-    $apiTokenID     = $params['serverusername'];
-    $apiTokenSecret = $params['serverpassword'];
-    $nodeConfigured = $params['configoption2'];
-
-    $vmid = proxmox_custom_getVMID($serviceId);
-    $node = proxmox_custom_resolveVMNode($serverHostname, $apiTokenID, $apiTokenSecret, $vmid, $nodeConfigured);
-
-    $userId        = $params['userid'];
-    $proxmoxUserID = 'client' . $userId . '@pve';
-
-    try {
-        $path   = "/vms/{$vmid}";
-        $roleid = 'PVEVMUser';
-        proxmox_custom_assignPermissions($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $path, $roleid);
-
-        // This function now waits for the task to complete
-        proxmox_custom_startVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
-
-        return 'success';
-    } catch (Exception $e) {
-        logModuleCall('proxmox_custom', __FUNCTION__, ['serviceid' => $serviceId], $e->getMessage(), $e->getTraceAsString());
-        return 'Error: ' . $e->getMessage();
-    }
+    return proxmox_custom_serviceAction($params, 'UnsuspendAccount');
 }
 
 function proxmox_custom_TerminateAccount(array $params)
 {
-    $serviceId      = $params['serviceid'];
-    $serverHostname = $params['serverhostname'];
-    $apiTokenID     = $params['serverusername'];
-    $apiTokenSecret = $params['serverpassword'];
-    $nodeConfigured = $params['configoption2'];
-    $roleid         = 'PVEVMUser';
-
-    $vmid = proxmox_custom_getVMID($serviceId);
-    $node = proxmox_custom_resolveVMNode($serverHostname, $apiTokenID, $apiTokenSecret, $vmid, $nodeConfigured);
-
-    $userId        = $params['userid'];
-    $proxmoxUserID = 'client' . $userId . '@pve';
-
-    try {
-        $isRunning = proxmox_custom_isVMRunning($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
-        if ($isRunning) {
-            // This function now waits for the task to complete
-            proxmox_custom_stopVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
-            logModuleCall('proxmox_custom', __FUNCTION__, 'Stopped VM', ['vmid' => $vmid], null);
-        }
-
-        $userExists = proxmox_custom_userExists($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID);
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Checked User Existence', ['proxmoxUserID' => $proxmoxUserID, 'userExists' => $userExists], null);
-        if ($userExists) {
-            $path = "/vms/{$vmid}";
-            proxmox_custom_removePermissions($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $path, $roleid);
-            logModuleCall('proxmox_custom', __FUNCTION__, 'Removed Permissions', ['proxmoxUserID' => $proxmoxUserID, 'path' => $path, 'roleid' => $roleid], null);
-        } else {
-            logModuleCall('proxmox_custom', __FUNCTION__, 'User Does Not Exist, Skipping Remove Permissions', ['proxmoxUserID' => $proxmoxUserID], null);
-        }
-
-        // This function now waits for the task to complete
-        proxmox_custom_destroyVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Destroyed VM', ['vmid' => $vmid], null);
-
-        if ($userExists) {
-            $hasOtherPermissions = proxmox_custom_userHasOtherPermissions($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $vmid);
-            logModuleCall('proxmox_custom', __FUNCTION__, 'Checked Other Permissions', ['proxmoxUserID' => $proxmoxUserID, 'hasOtherPermissions' => $hasOtherPermissions], null);
-            if (!$hasOtherPermissions) {
-                proxmox_custom_deleteUser($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID);
-                logModuleCall('proxmox_custom', __FUNCTION__, 'Deleted User', ['proxmoxUserID' => $proxmoxUserID], null);
-            } else {
-                logModuleCall('proxmox_custom', __FUNCTION__, 'User Has Other Permissions, Skipping Delete', ['proxmoxUserID' => $proxmoxUserID], null);
-            }
-        }
-
-        return 'success';
-    } catch (Exception $e) {
-        logModuleCall('proxmox_custom', __FUNCTION__, ['serviceid' => $serviceId], $e->getMessage(), $e->getTraceAsString());
-        return 'Error: ' . $e->getMessage();
-    }
+    return proxmox_custom_serviceAction($params, 'TerminateAccount');
 }
 
-
-// --- ASYNC PROVISIONING FUNCTIONS --- //
-
-/**
- * Ensures the mod_proxmox_tasks table exists. Called once per request if needed.
- */
-function proxmox_custom_ensureTaskTable()
-{
-    static $checked = false;
-    if ($checked) return;
-    $checked = true;
-
-    if (!Capsule::schema()->hasTable('mod_proxmox_tasks')) {
-        Capsule::schema()->create('mod_proxmox_tasks', function ($table) {
-            $table->increments('id');
-            $table->integer('service_id');
-            $table->integer('server_id');
-            $table->string('task_type', 50)->default('create');
-            $table->string('stage', 50)->default('cloning');
-            $table->string('upid', 255)->nullable();
-            $table->text('params');
-            $table->string('status', 20)->default('pending');
-            $table->text('error_message')->nullable();
-            $table->integer('attempts')->default(0);
-            $table->dateTime('created_at');
-            $table->dateTime('updated_at');
-        });
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Created mod_proxmox_tasks table', null, null);
-    }
-}
-
-/**
- * Starts a Proxmox clone operation and returns the UPID without waiting.
- *
- * @return string The UPID of the clone task.
- * @throws Exception
- */
-function proxmox_custom_startCloneVM($hostname, $apiTokenID, $apiTokenSecret, $node, $templateId, $newVMID, $vmName)
-{
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$templateId}/clone";
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Starting clone (no wait)', ['URL' => $url, 'newVMID' => $newVMID, 'vmName' => $vmName], null);
-
-    $postFieldsArray = ['newid' => $newVMID, 'name' => $vmName, 'full' => 1, 'target' => $node];
-    $postFields = http_build_query($postFieldsArray, '', '&', PHP_QUERY_RFC3986);
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}", 'Content-Type: application/x-www-form-urlencoded'];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_CUSTOMREQUEST  => 'POST',
-        CURLOPT_POSTFIELDS     => $postFields,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Clone Start Response', ['Response' => $response, 'cURL Error' => $curlError], null);
-
-    if ($response === false) {
-        throw new Exception('Start Clone VM failed: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-    if (isset($data['errors']) && !empty($data['errors'])) {
-        throw new Exception('Start Clone VM failed: ' . json_encode($data['errors']));
-    }
-
-    if (isset($data['data'])) {
-        return $data['data']; // Return the UPID
-    }
-
-    throw new Exception('Could not retrieve task ID for clone operation.');
-}
-
-/**
- * Continues async provisioning for all pending tasks.
- * Called from the WHMCS cron hook.
- */
-function proxmox_custom_continueProvisioning()
-{
-    proxmox_custom_ensureTaskTable();
-
-    $pendingTasks = Capsule::table('mod_proxmox_tasks')
-        ->where('status', 'pending')
-        ->orderBy('created_at', 'asc')
-        ->get();
-
-    foreach ($pendingTasks as $task) {
-        try {
-            $p = json_decode($task->params, true);
-            $hostname       = $p['serverhostname'];
-            $apiTokenID     = $p['serverusername'];
-            $apiTokenSecret = $p['serverpassword'];
-            $node           = $p['node'];
-            $vmid           = $p['vmid'];
-            $serviceId      = $p['serviceid'];
-
-            logModuleCall('proxmox_custom', __FUNCTION__, "Processing task {$task->id}", ['stage' => $task->stage, 'vmid' => $vmid], null);
-
-            Capsule::table('mod_proxmox_tasks')->where('id', $task->id)->update([
-                'updated_at' => date('Y-m-d H:i:s'),
-            ]);
-
-            switch ($task->stage) {
-
-                // ── STAGE: cloning ─────────────────────────────────────────
-                case 'cloning':
-                    $taskStatus = proxmox_custom_getTaskStatus($hostname, $apiTokenID, $apiTokenSecret, $node, $task->upid);
-
-                    if (isset($taskStatus['status']) && $taskStatus['status'] === 'running') {
-                        logModuleCall('proxmox_custom', __FUNCTION__, "Clone still running for task {$task->id}", null, null);
-                        break; // Still running, will check again next cron
-                    }
-
-                    if (!isset($taskStatus['exitstatus']) || $taskStatus['exitstatus'] !== 'OK') {
-                        throw new Exception('Clone task failed: ' . ($taskStatus['exitstatus'] ?? 'Unknown'));
-                    }
-
-                    logModuleCall('proxmox_custom', __FUNCTION__, "Clone completed for task {$task->id}. Advancing to stop_vm.", null, null);
-                    Capsule::table('mod_proxmox_tasks')->where('id', $task->id)->update([
-                        'stage'      => 'stop_vm',
-                        'upid'       => null,
-                        'updated_at' => date('Y-m-d H:i:s'),
-                    ]);
-                    break;
-
-                // ── STAGE: stop_vm ─────────────────────────────────────────
-                case 'stop_vm':
-                    // Check if VM is already stopped (full clones create stopped VMs)
-                    $vmStatus = proxmox_custom_getVMStatus($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
-                    if (isset($vmStatus['status']) && $vmStatus['status'] === 'stopped') {
-                        logModuleCall('proxmox_custom', __FUNCTION__, "VM already stopped for task {$task->id}. Advancing to configure.", null, null);
-                    } else {
-                        proxmox_custom_stopVM($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
-                        logModuleCall('proxmox_custom', __FUNCTION__, "VM stopped for task {$task->id}. Advancing to configure.", null, null);
-                    }
-
-                    Capsule::table('mod_proxmox_tasks')->where('id', $task->id)->update([
-                        'stage'      => 'configure',
-                        'updated_at' => date('Y-m-d H:i:s'),
-                    ]);
-                    break;
-
-                // ── STAGE: configure (resize + config + net speed) ────────
-                case 'configure':
-                    // Resize disk
-                    $baseDiskSize = 10;
-                    $increaseSize = $p['diskSizeGB'] - $baseDiskSize;
-                    if ($increaseSize > 0) {
-                        try {
-                            proxmox_custom_resizeDisk($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, 'scsi0', $increaseSize);
-                            logModuleCall('proxmox_custom', __FUNCTION__, "Disk resized for task {$task->id}", ['increaseSize' => $increaseSize], null);
-                        } catch (Exception $e) {
-                            logModuleCall('proxmox_custom', __FUNCTION__, "Disk resize failed (non-fatal) for task {$task->id}", $e->getMessage(), null);
-                        }
-                    }
-
-                    // Configure VM
-                    // privateIP: hoy nada inserta en mod_proxmox_tasks, asi que esta rama
-                    // no corre. Si se reactiva, el pool tiene que traer el cuarto campo o
-                    // el VPS nace sin ipfilter (el ?? null hace que simplemente se omita).
-                    proxmox_custom_configureVM(
-                        $hostname, $apiTokenID, $apiTokenSecret, $node, $vmid,
-                        $p['cpuCores'], $p['ramMB'], $p['userid'], $p['password'],
-                        $p['macAddress'], $p['bridge'], $p['mtu'], $p['privateIP'] ?? null
-                    );
-                    logModuleCall('proxmox_custom', __FUNCTION__, "VM configured for task {$task->id}", null, null);
-
-                    // Set network speed
-                    proxmox_custom_setNetworkSpeed($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $p['networkSpeed']);
-                    logModuleCall('proxmox_custom', __FUNCTION__, "Network speed set for task {$task->id}", null, null);
-
-                    Capsule::table('mod_proxmox_tasks')->where('id', $task->id)->update([
-                        'stage'      => 'start_vm',
-                        'updated_at' => date('Y-m-d H:i:s'),
-                    ]);
-                    break;
-
-                // ── STAGE: start_vm ────────────────────────────────────────
-                case 'start_vm':
-                    proxmox_custom_startVM($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
-                    logModuleCall('proxmox_custom', __FUNCTION__, "VM started for task {$task->id}. Provisioning complete!", null, null);
-
-                    // Mark as completed
-                    Capsule::table('mod_proxmox_tasks')->where('id', $task->id)->update([
-                        'stage'      => 'completed',
-                        'status'     => 'completed',
-                        'updated_at' => date('Y-m-d H:i:s'),
-                    ]);
-                    break;
-
-                default:
-                    logModuleCall('proxmox_custom', __FUNCTION__, "Unknown stage '{$task->stage}' for task {$task->id}", null, null);
-                    break;
-            }
-
-        } catch (Exception $e) {
-            // Fail immediately — no retries. Check WHMCS Module Log for details.
-            logModuleCall('proxmox_custom', __FUNCTION__, "Task {$task->id} FAILED at stage '{$task->stage}'", $e->getMessage(), $e->getTraceAsString());
-
-            Capsule::table('mod_proxmox_tasks')->where('id', $task->id)->update([
-                'status'        => 'failed',
-                'error_message' => $e->getMessage(),
-                'updated_at'    => date('Y-m-d H:i:s'),
-            ]);
-
-            // If the clone already finished, clean up the partially-provisioned VM
-            if ($task->stage !== 'cloning' && !empty($vmid)) {
-                try {
-                    logModuleCall('proxmox_custom', __FUNCTION__, "Cleaning up failed VM {$vmid}", null, null);
-                    // Try stopping first (may already be stopped)
-                    try { proxmox_custom_stopVM($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid); } catch (Exception $ignore) {}
-                    sleep(3);
-                    proxmox_custom_destroyVM($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
-                    logModuleCall('proxmox_custom', __FUNCTION__, "Successfully cleaned up failed VM {$vmid}", null, null);
-                } catch (Exception $cleanupErr) {
-                    logModuleCall('proxmox_custom', __FUNCTION__, "Failed to clean up VM {$vmid}", $cleanupErr->getMessage(), null);
-                }
-            }
-        }
-    }
-}
 
 // --- HELPER FUNCTIONS --- //
 
@@ -686,34 +164,24 @@ function proxmox_custom_continueProvisioning()
  */
 function proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid, $timeout = 300)
 {
-    $startTime = time();
-    logModuleCall('proxmox_custom', __FUNCTION__, "Waiting for task {$upid} to complete...", null, null);
-
-    while (time() - $startTime < $timeout) {
-        try {
-            $taskStatus = proxmox_custom_getTaskStatus($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
-            
-            if (isset($taskStatus['status']) && $taskStatus['status'] === 'running') {
-                sleep(5); // Wait 5 seconds before polling again
-                continue;
-            }
-            
-            if (isset($taskStatus['exitstatus']) && $taskStatus['exitstatus'] === 'OK') {
-                logModuleCall('proxmox_custom', __FUNCTION__, "Task {$upid} completed successfully.", $taskStatus, null);
-                return true; // Task completed successfully
-            } else {
-                $errorMessage = "Task {$upid} failed with exit status: " . ($taskStatus['exitstatus'] ?? 'Unknown');
-                 logModuleCall('proxmox_custom', __FUNCTION__, $errorMessage, $taskStatus, null);
-                throw new Exception($errorMessage);
-            }
-
-        } catch (Exception $e) {
-            // Rethrow exception from getTaskStatus or the one we created
-            throw $e;
-        }
+    if (!is_string($upid) || !preg_match('/^UPID:([A-Za-z0-9_.-]+):/', $upid, $match)) {
+        throw new RuntimeException('Proxmox did not return a valid task identifier.');
     }
-    
-    throw new Exception("Timed out waiting for task {$upid} to complete.");
+    $node = $match[1];
+    $deadline = microtime(true) + max(1, (int) $timeout);
+    do {
+        $remaining = max(1, (int) ceil($deadline - microtime(true)));
+        $status = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'GET',
+            '/nodes/' . rawurlencode($node) . '/tasks/' . rawurlencode($upid) . '/status', [], min(30, $remaining));
+        if (($status['status'] ?? '') === 'stopped') {
+            if (($status['exitstatus'] ?? '') !== 'OK') { throw new RuntimeException('Proxmox task failed. Inspect the task in the administrator panel.'); }
+            return true;
+        }
+        if (($status['status'] ?? '') !== 'running') { throw new RuntimeException('Invalid Proxmox task status.'); }
+        if (microtime(true) >= $deadline) { break; }
+        usleep(500000);
+    } while (microtime(true) < $deadline);
+    throw new RuntimeException('Timed out waiting for Proxmox task; verify its state before retrying.');
 }
 
 /**
@@ -727,328 +195,46 @@ function proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenS
  * @return array
  * @throws Exception
  */
-function proxmox_custom_getTaskStatus($hostname, $apiTokenID, $apiTokenSecret, $node, $upid)
-{
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/tasks/" . urlencode($upid) . "/status";
-
-    $headers = [
-        "Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}",
-    ];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($response === false) {
-        throw new Exception("Failed to retrieve task status for {$upid}: " . $curlError);
-    }
-    
-    $data = json_decode($response, true);
-    
-    if ($httpCode >= 200 && $httpCode < 300 && isset($data['data'])) {
-        return $data['data'];
-    } else {
-        $errorMessage = isset($data['errors']) ? json_encode($data['errors']) : $response;
-        throw new Exception("Failed to retrieve task status for {$upid}. API response: " . $errorMessage);
-    }
-}
 
 // Function to check if a user exists
 function proxmox_custom_userExists($hostname, $apiTokenID, $apiTokenSecret, $userid)
 {
-    $url = "https://{$hostname}/api2/json/access/users";
-
-    $headers = [
-        "Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}",
-    ];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER => $headers,
-    ]);
-
-    $response = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($response === false) {
-        throw new Exception('Check user existence failed: ' . $curlError);
+    foreach (proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'GET', '/access/users') as $user) {
+        if (($user['userid'] ?? '') === $userid) { return true; }
     }
-
-    if ($httpCode >= 200 && $httpCode < 300) {
-        $data = json_decode($response, true);
-        if (isset($data['data'])) {
-            foreach ($data['data'] as $user) {
-                if ($user['userid'] === $userid) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    } else {
-        throw new Exception('Check user existence failed: Invalid response');
-    }
+    return false;
 }
 
 // Function to remove permissions from a user for a VM
 function proxmox_custom_removePermissions($hostname, $apiTokenID, $apiTokenSecret, $userid, $path, $roleid)
 {
-    $url = "https://{$hostname}/api2/json/access/acl";
-
-    $postFieldsArray = [
-        'path'      => $path,
-        'users'     => $userid,
-        'roles'     => $roleid,
-        'propagate' => 0,
-        'delete'    => 1,
-    ];
-
-    $postFields = http_build_query($postFieldsArray, '', '&', PHP_QUERY_RFC3986);
-
-    $headers = [
-        "Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}",
-        'Content-Type: application/x-www-form-urlencoded',
-    ];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_CUSTOMREQUEST  => 'PUT',
-        CURLOPT_POSTFIELDS     => $postFields,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    logModuleCall('proxmox_custom', __FUNCTION__, ['URL' => $url, 'Post Fields' => $postFieldsArray, 'Headers' => $headers,], ['Response' => $response, 'HTTP Code' => $httpCode, 'cURL Error' => $curlError,]);
-
-    if ($response === false) {
-        throw new Exception('Remove permissions failed: ' . $curlError);
-    }
-
-    if ($httpCode >= 200 && $httpCode < 300) {
-        return true;
-    } else {
-        $data = json_decode($response, true);
-        $errorMessage = isset($data['errors']) ? json_encode($data['errors']) : $response;
-        throw new Exception('Remove permissions failed: ' . $errorMessage);
-    }
+    proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'PUT', '/access/acl', ['path'=>$path, 'users'=>$userid, 'roles'=>$roleid, 'propagate'=>0, 'delete'=>1]);
+    return true;
 }
 
 // Function to check if a user has permissions elsewhere
-function proxmox_custom_userHasOtherPermissions($hostname, $apiTokenID, $apiTokenSecret, $userid, $excludeVmid)
-{
-    $url = "https://{$hostname}/api2/json/access/permissions?userid=" . urlencode($userid);
-
-    $headers = [
-        "Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}",
-    ];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER => $headers,
-    ]);
-
-    $response = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($response === false) {
-        throw new Exception('Check user permissions failed: ' . $curlError);
-    }
-
-    if ($httpCode >= 200 && $httpCode < 300) {
-        $data = json_decode($response, true);
-        if (isset($data['data'])) {
-            foreach ($data['data'] as $path => $permissions) {
-                if ($path !== "/vms/{$excludeVmid}") {
-                    return true;
-                }
-            }
-        }
-        return false;
-    } else {
-        throw new Exception('Check user permissions failed: Invalid response');
-    }
-}
 
 // Function to delete a user
-function proxmox_custom_deleteUser($hostname, $apiTokenID, $apiTokenSecret, $userid)
-{
-    $url = "https://{$hostname}/api2/json/access/users/" . urlencode($userid);
-
-    $headers = [
-        "Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}",
-    ];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_CUSTOMREQUEST => 'DELETE',
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER => $headers,
-    ]);
-
-    $response = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($response === false) {
-        throw new Exception('Delete user failed: ' . $curlError);
-    }
-
-    if ($httpCode >= 200 && $httpCode < 300) {
-        return true;
-    } else {
-        $data = json_decode($response, true);
-        $errorMessage = isset($data['errors']) ? json_encode($data['errors']) : json_encode($data);
-        throw new Exception('Delete user failed: ' . $errorMessage);
-    }
-}
 
 // Function to check if a VM is running
 function proxmox_custom_isVMRunning($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid)
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/status/current";
-
-    $headers = [
-        "Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}",
-    ];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    logModuleCall('proxmox_custom', __FUNCTION__, ['URL' => $url, 'Headers' => $headers,], ['Response'   => $response, 'HTTP Code'  => $httpCode, 'cURL Error' => $curlError,]);
-
-    if ($response === false) {
-        throw new Exception('Check VM status failed: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-
-    if ($httpCode >= 200 && $httpCode < 300 && isset($data['data']['status'])) {
-        return $data['data']['status'] === 'running';
-    } else {
-        $errorMessage = isset($data['errors']) ? json_encode($data['errors']) : $response;
-        throw new Exception('Check VM status failed: ' . $errorMessage);
-    }
+    return proxmox_custom_getVMStatus($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid) === 'running';
 }
 
 // Function to stop a VM
 function proxmox_custom_stopVM($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid)
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/status/stop";
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Stopping VM', ['URL' => $url, 'vmid' => $vmid], null);
-
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_POST => true,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER => $headers,
-    ]);
-
-    $response = curl_exec($ch);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Stop VM Response', ['Response' => $response, 'cURL Error' => $curlError], null);
-
-    if ($response === false) {
-        throw new Exception('Stop VM failed: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-    if (isset($data['errors']) && !empty($data['errors'])) {
-        throw new Exception('Stop VM failed: ' . json_encode($data['errors']));
-    }
-
-    if (isset($data['data'])) {
-        $upid = $data['data'];
-        proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
-    } else {
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Could not retrieve task ID for stop operation. Waiting for status change instead.', ['vmid' => $vmid], null);
-        proxmox_custom_waitForVMStatus($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, 'stopped');
-    }
-
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Stop VM Success', ['vmid' => $vmid], null);
-    return true;
+    $upid = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'POST', proxmox_custom_vmPath($node, $vmid) . '/status/stop');
+    return proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
 }
 
 
 // Function to destroy a VM
 function proxmox_custom_destroyVM($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid)
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}";
-
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_CUSTOMREQUEST => 'DELETE',
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER => $headers,
-    ]);
-
-    $response = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($response === false) {
-        throw new Exception('Destroy VM failed: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-    if ($httpCode >= 200 && $httpCode < 300) {
-        if (isset($data['data'])) {
-            $upid = $data['data'];
-            proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
-        }
-        return true;
-    } else {
-        $errorMessage = isset($data['errors']) ? json_encode($data['errors']) : json_encode($data);
-        throw new Exception('Destroy VM failed: ' . $errorMessage);
-    }
+    $upid = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'DELETE', proxmox_custom_vmPath($node, $vmid));
+    return proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
 }
 
 /**
@@ -1063,90 +249,26 @@ function proxmox_custom_destroyVM($hostname, $apiTokenID, $apiTokenSecret, $node
  */
 function proxmox_custom_vmidExists($hostname, $apiTokenID, $apiTokenSecret, $vmid)
 {
-    $url = "https://{$hostname}/api2/json/cluster/resources?type=vm";
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    logModuleCall('proxmox_custom', __FUNCTION__, ['URL' => $url, 'vmid' => $vmid], ['Response' => $response, 'cURL Error' => $curlError], null);
-
-    if ($response === false) {
-        throw new Exception('Check VMID existence failed: ' . $curlError);
+    foreach (proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'GET', '/cluster/resources', ['type'=>'vm']) as $vm) {
+        if ((int) ($vm['vmid'] ?? 0) === (int) $vmid) { return true; }
     }
-
-    $data = json_decode($response, true);
-    if ($httpCode >= 200 && $httpCode < 300 && isset($data['data'])) {
-        foreach ($data['data'] as $resource) {
-            if (isset($resource['vmid']) && (int)$resource['vmid'] === (int)$vmid) {
-                return true;
-            }
-        }
-        return false;
-    } else {
-        $errorMessage = isset($data['errors']) ? json_encode($data['errors']) : $response;
-        throw new Exception('Check VMID existence failed: ' . $errorMessage);
-    }
+    return false;
 }
 
-function proxmox_custom_cloneVM($hostname, $apiTokenID, $apiTokenSecret, $node, $templateId, $newVMID, $vmName)
+function proxmox_custom_cloneVM($hostname, $apiTokenID, $apiTokenSecret, $node, $templateId, $newVMID, $vmName, $ownershipMarker = '', $pool = '')
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$templateId}/clone";
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Cloning VM', ['URL' => $url, 'newVMID' => $newVMID, 'vmName' => $vmName], null);
-
-    $postFieldsArray = ['newid' => $newVMID, 'name' => $vmName, 'full' => 1, 'target' => $node,];
-    $postFields = http_build_query($postFieldsArray, '', '&', PHP_QUERY_RFC3986);
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}", 'Content-Type: application/x-www-form-urlencoded',];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_CUSTOMREQUEST  => 'POST',
-        CURLOPT_POSTFIELDS     => $postFields,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Clone VM Response', ['Response' => $response, 'cURL Error' => $curlError], null);
-
-    if ($response === false) {
-        throw new Exception('Clone VM failed: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-    if (isset($data['errors']) && !empty($data['errors'])) {
-        throw new Exception('Clone VM failed: ' . json_encode($data['errors']));
-    }
-
-    if (isset($data['data'])) {
-        $upid = $data['data'];
-        proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
-    } else {
-        throw new Exception('Could not retrieve task ID for clone operation.');
-    }
-
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Clone VM Success', ['newVMID' => $newVMID], null);
+    $fields = ['newid' => $newVMID, 'name' => $vmName, 'full' => 1, 'target' => $node];
+    if ($ownershipMarker !== '') { $fields['description'] = $ownershipMarker; }
+    if ($pool !== '') { $fields['pool'] = $pool; }
+    $upid = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'POST', "/nodes/{$node}/qemu/{$templateId}/clone", $fields);
+    if (!is_string($upid) || strpos($upid, 'UPID:') !== 0) { throw new Exception('Clone returned no valid task ID.'); }
+    proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
     return true;
 }
 
 // Function to configure VM
 function proxmox_custom_configureVM($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $cpuCores, $ram, $userId, $password, $macAddress, $bridge = 'vmbr1', $mtu = null, $privateIP = null, $isolationGroupPrefix = '')
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/config";
     
     $cloudInitUser     = 'client' . $userId;
     $cloudInitPassword = $password;
@@ -1171,73 +293,27 @@ function proxmox_custom_configureVM($hostname, $apiTokenID, $apiTokenSecret, $no
         'net0'       => $netConfig,
     ];
 
-    $postFields = http_build_query($postFieldsArray, '', '&', PHP_QUERY_RFC3986);
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}", 'Content-Type: application/x-www-form-urlencoded',];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_CUSTOMREQUEST  => 'PUT',
-        CURLOPT_POSTFIELDS     => $postFields,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Configure VM Response', ['Response' => $response, 'cURL Error' => $curlError], null);
-
-    if ($response === false) {
-        throw new Exception('Configure VM failed: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-    if (isset($data['errors']) && !empty($data['errors'])) {
-        throw new Exception('Configure VM failed: ' . json_encode($data['errors']));
-    }
-
-    if (isset($data['data'])) {
-        $upid = $data['data'];
+    $upid = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'PUT', "/nodes/{$node}/qemu/{$vmid}/config", $postFieldsArray);
+    if (is_string($upid) && strpos($upid, 'UPID:') === 0) {
         proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
     }
 
     logModuleCall('proxmox_custom', __FUNCTION__, 'Configure VM Success', ['vmid' => $vmid, 'status' => 'Configurations applied successfully'], null);
 
-    // Anti-spoofing. No es opcional: net0 ya sale con firewall=1 y sin estas opciones
-    // Proxmox aplica su politica por defecto (policy_in DROP) y el VPS nace sin
-    // conectividad entrante.
-    //
-    // ORDEN CRITICO: el ipset tiene que existir Y tener la IP antes de prender ipfilter.
-    // Con ipfilter=1 y el ipset vacio, Proxmox dropea TODO el saliente del VPS. Por eso
-    // si el ipset falla se deja ipfilter=0: un VPS que puede spoofear es un problema,
-    // uno sin red es un reembolso.
+    // Never start a VM when an explicitly configured anti-spoofing IP cannot be installed.
     $ipfilter = 0;
     if (!empty($privateIP)) {
-        try {
-            if (proxmox_custom_configureVMIPFilter($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $privateIP)) {
-                $ipfilter = 1;
-            }
-        } catch (Exception $e) {
-            logModuleCall('proxmox_custom', __FUNCTION__, 'ipset fallo, se deja ipfilter=0', $e->getMessage(), null);
+        if (!proxmox_custom_configureVMIPFilter($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $privateIP)) {
+            throw new Exception('Required private IP anti-spoofing filter was not applied.');
         }
-    } else {
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Sin IP privada en el pool: el VPS queda sin ipfilter', ['vmid' => $vmid, 'mac' => $macAddress, 'bridge' => $bridge], null);
+        $ipfilter = 1;
     }
 
-    // Un try por llamada: si falla el firewall no queremos perder tambien el aislamiento,
-    // que es independiente. Antes compartian un solo try y se caian los dos juntos.
-    try {
-        proxmox_custom_configureVMFirewall($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $ipfilter);
-    } catch (Exception $e) {
-        logModuleCall('proxmox_custom', __FUNCTION__, 'VM firewall options failed (non-fatal)', $e->getMessage(), null);
+    if (!proxmox_custom_configureVMFirewall($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $ipfilter)) {
+        throw new Exception('Required VM firewall options were not applied.');
     }
-
-    try {
-        proxmox_custom_configureVMIsolation($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $bridge, $isolationGroupPrefix);
-    } catch (Exception $e) {
-        logModuleCall('proxmox_custom', __FUNCTION__, 'VM isolation failed (non-fatal)', $e->getMessage(), null);
+    if (trim((string) $isolationGroupPrefix) !== '' && !proxmox_custom_configureVMIsolation($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $bridge, $isolationGroupPrefix)) {
+        throw new Exception('Required VM isolation was not applied.');
     }
 
     return true;
@@ -1265,58 +341,16 @@ function proxmox_custom_configureVM($hostname, $apiTokenID, $apiTokenSecret, $no
  */
 function proxmox_custom_configureVMIsolation($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $bridge, $groupPrefix = '')
 {
-    // Sin prefijo no hay aislamiento: es opcional y depende de que el operador haya
-    // creado los security groups en cluster.fw.
-    $groupPrefix = trim((string) $groupPrefix);
-    if ($groupPrefix === '') {
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Aislamiento omitido: IsolationGroupPrefix vacio', ['vmid' => $vmid, 'bridge' => $bridge], null);
-        return false;
+    $group = trim($groupPrefix) . $bridge;
+    if (trim($groupPrefix) === '') { return false; }
+    $path = proxmox_custom_vmPath($node,$vmid).'/firewall/rules';
+    foreach (proxmox_custom_apiRequest($hostname,$apiTokenID,$apiTokenSecret,'GET',$path) as $rule) {
+        if (($rule['type']??'') === 'group' && ($rule['action']??'') === $group) {
+            if (empty($rule['enable'])) { proxmox_custom_apiRequest($hostname,$apiTokenID,$apiTokenSecret,'PUT',$path.'/'.(int)$rule['pos'],['enable'=>1]); }
+            return true;
+        }
     }
-
-    // Si el grupo no existe en cluster.fw la API lo rechaza y el llamador lo registra
-    // como no-fatal, asi que no hace falta mantener aca una lista de bridges validos.
-    $grupo = $groupPrefix . $bridge;
-
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/firewall/rules";
-    $headers = [
-        "Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}",
-        'Content-Type: application/x-www-form-urlencoded',
-    ];
-
-    $postFields = http_build_query([
-        'type'   => 'group',
-        'action' => $grupo,
-        'enable' => 1,
-    ], '', '&', PHP_QUERY_RFC3986);
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => $postFields,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-    $response  = curl_exec($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-
-    if ($response === false) {
-        throw new Exception('Configure VM isolation failed: ' . $curlError);
-    }
-    // Sin este chequeo, un 401/403 cuyo cuerpo no traiga la clave 'errors' devuelve
-    // true y el alta sale 'success' con el VPS sin aislar y sin rastro en el log.
-    if ($httpCode < 200 || $httpCode >= 300) {
-        throw new Exception("Configure VM isolation failed: HTTP {$httpCode} " . $response);
-    }
-    $data = json_decode($response, true);
-    if (isset($data['errors']) && !empty($data['errors'])) {
-        throw new Exception('Configure VM isolation failed: ' . json_encode($data['errors']));
-    }
-
-    logModuleCall('proxmox_custom', __FUNCTION__, 'VM isolation group applied', ['vmid' => $vmid, 'bridge' => $bridge, 'group' => $grupo], null);
+    proxmox_custom_apiRequest($hostname,$apiTokenID,$apiTokenSecret,'POST',$path,['type'=>'group','action'=>$group,'enable'=>1]);
     return true;
 }
 
@@ -1334,89 +368,24 @@ function proxmox_custom_configureVMIsolation($hostname, $apiTokenID, $apiTokenSe
  */
 function proxmox_custom_configureVMIPFilter($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $privateIP, $nic = 'net0')
 {
-    if (!filter_var($privateIP, FILTER_VALIDATE_IP)) {
-        throw new Exception("IP privada invalida para el ipfilter: '{$privateIP}'");
-    }
-
-    $ipset   = "ipfilter-{$nic}";
-    $base    = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/firewall/ipset";
-    $headers = [
-        "Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}",
-        'Content-Type: application/x-www-form-urlencoded',
-    ];
-
-    // 1. crear el ipset. Si ya existe (reinstall sobre el mismo VMID) no es un error.
-    $ch = curl_init($base);
-    curl_setopt_array($ch, [
-        CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => http_build_query(['name' => $ipset], '', '&', PHP_QUERY_RFC3986),
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-    if ($response === false) {
-        throw new Exception("No se pudo crear el ipset {$ipset}: " . $curlError);
-    }
-    if (($httpCode < 200 || $httpCode >= 300) && stripos((string) $response, 'already exists') === false) {
-        throw new Exception("No se pudo crear el ipset {$ipset}: HTTP {$httpCode} " . $response);
-    }
-
-    // 2. cargarle la IP privada
-    $ch = curl_init("{$base}/{$ipset}");
-    curl_setopt_array($ch, [
-        CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => http_build_query(['cidr' => $privateIP], '', '&', PHP_QUERY_RFC3986),
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-    if ($response === false) {
-        throw new Exception("No se pudo agregar {$privateIP} al ipset {$ipset}: " . $curlError);
-    }
-    if (($httpCode < 200 || $httpCode >= 300) && stripos((string) $response, 'already exists') === false) {
-        throw new Exception("No se pudo agregar {$privateIP} al ipset {$ipset}: HTTP {$httpCode} " . $response);
-    }
-
-    // 3. releer y confirmar. Es el unico paso que realmente prueba que quedo, y de el
-    //    depende que sea seguro prender ipfilter.
-    $ch = curl_init("{$base}/{$ipset}");
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    $encontrada = false;
-    if ($response !== false && $httpCode >= 200 && $httpCode < 300) {
-        $data = json_decode($response, true);
-        if (isset($data['data']) && is_array($data['data'])) {
-            foreach ($data['data'] as $entrada) {
-                if (isset($entrada['cidr']) && trim($entrada['cidr']) === $privateIP) {
-                    $encontrada = true;
-                    break;
-                }
-            }
+    if (!filter_var($privateIP,FILTER_VALIDATE_IP) || !preg_match('/^net[0-9]+$/D',$nic)) { throw new RuntimeException('Invalid IP filter parameters.'); }
+    $path = proxmox_custom_vmPath($node,$vmid).'/firewall/ipset';
+    $name = 'ipfilter-'.$nic;
+    $sets = proxmox_custom_apiRequest($hostname,$apiTokenID,$apiTokenSecret,'GET',$path);
+    if (!in_array($name,array_column($sets,'name'),true)) { proxmox_custom_apiRequest($hostname,$apiTokenID,$apiTokenSecret,'POST',$path,['name'=>$name]); }
+    $path .= '/'.$name;
+    $entries = proxmox_custom_apiRequest($hostname,$apiTokenID,$apiTokenSecret,'GET',$path);
+    $normalized = $privateIP . (strpos($privateIP,':')===false ? '/32' : '/128');
+    foreach ($entries as $entry) {
+        if (!in_array($entry['cidr']??'',[$privateIP,$normalized],true) || !empty($entry['nomatch'])) {
+            throw new RuntimeException('Existing IP filter has unexpected entries. Manual review required.');
         }
     }
-    if (!$encontrada) {
-        throw new Exception("El ipset {$ipset} quedo sin {$privateIP}: NO prender ipfilter");
+    if (!$entries) { proxmox_custom_apiRequest($hostname,$apiTokenID,$apiTokenSecret,'POST',$path,['cidr'=>$privateIP]); }
+    $entries = proxmox_custom_apiRequest($hostname,$apiTokenID,$apiTokenSecret,'GET',$path);
+    if (count($entries)!==1 || !in_array($entries[0]['cidr']??'',[$privateIP,$normalized],true) || !empty($entries[0]['nomatch'])) {
+        throw new RuntimeException('IP filter could not be verified.');
     }
-
-    logModuleCall('proxmox_custom', __FUNCTION__, 'ipset listo', ['vmid' => $vmid, 'ipset' => $ipset, 'cidr' => $privateIP], null);
     return true;
 }
 
@@ -1438,255 +407,18 @@ function proxmox_custom_configureVMIPFilter($hostname, $apiTokenID, $apiTokenSec
  */
 function proxmox_custom_configureVMFirewall($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $ipfilter = 0)
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/firewall/options";
-
-    $postFields = http_build_query([
-        'enable'     => 1,
-        'policy_in'  => 'ACCEPT',
-        'policy_out' => 'ACCEPT',
-        'macfilter'  => 1,
-        'ipfilter'   => $ipfilter ? 1 : 0,
-        'ndp'        => 1,
-        'radv'       => 0,
-    ], '', '&', PHP_QUERY_RFC3986);
-
-    $headers = [
-        "Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}",
-        'Content-Type: application/x-www-form-urlencoded',
-    ];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_CUSTOMREQUEST  => 'PUT',
-        CURLOPT_POSTFIELDS     => $postFields,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-    logModuleCall('proxmox_custom', __FUNCTION__, 'VM firewall options', ['vmid' => $vmid, 'ipfilter' => $ipfilter ? 1 : 0, 'HTTP Code' => $httpCode, 'Response' => $response, 'cURL Error' => $curlError], null);
-
-    if ($response === false) {
-        throw new Exception('Configure VM firewall failed: ' . $curlError);
-    }
-    if ($httpCode < 200 || $httpCode >= 300) {
-        throw new Exception("Configure VM firewall failed: HTTP {$httpCode} " . $response);
-    }
-
-    $data = json_decode($response, true);
-    if (isset($data['errors']) && !empty($data['errors'])) {
-        throw new Exception('Configure VM firewall failed: ' . json_encode($data['errors']));
-    }
-
+    proxmox_custom_apiRequest($hostname,$apiTokenID,$apiTokenSecret,'PUT',proxmox_custom_vmPath($node,$vmid).'/firewall/options',
+        ['enable'=>1,'policy_in'=>'ACCEPT','policy_out'=>'ACCEPT','macfilter'=>1,'ipfilter'=>$ipfilter?1:0,'ndp'=>1,'radv'=>0]);
     return true;
 }
 
 // Modify the saveVMDetails function to accept $publicIP
 function proxmox_custom_saveVMDetails($serviceId, $vmid, $publicIP = null)
 {
-    $fields = Capsule::table('tblcustomfields')->where('type', 'product')->whereIn('fieldname', ['VMID', 'IP'])->pluck('id', 'fieldname');
-
-    if (isset($fields['VMID'])) {
-        Capsule::table('tblcustomfieldsvalues')->updateOrInsert(['fieldid' => $fields['VMID'], 'relid' => $serviceId], ['value' => $vmid]);
-    } else {
-        $fieldId = Capsule::table('tblcustomfields')->insertGetId(['type' => 'product', 'relid' => 0, 'fieldname' => 'VMID', 'fieldtype' => 'text', 'description' => 'Proxmox VMID', 'required' => '0', 'showorder' => '0', 'showinvoice' => '0',]);
-        Capsule::table('tblcustomfieldsvalues')->updateOrInsert(['fieldid' => $fieldId, 'relid' => $serviceId], ['value' => $vmid]);
-    }
-
-    if ($publicIP && isset($fields['IP'])) {
-        Capsule::table('tblcustomfieldsvalues')->updateOrInsert(['fieldid' => $fields['IP'], 'relid' => $serviceId], ['value' => $publicIP]);
-    } elseif ($publicIP) {
-        $fieldId = Capsule::table('tblcustomfields')->insertGetId(['type' => 'product', 'relid' => 0, 'fieldname' => 'IP', 'fieldtype' => 'text', 'description' => 'Assigned Public IP', 'required' => '0', 'showorder' => '0', 'showinvoice' => '0',]);
-        Capsule::table('tblcustomfieldsvalues')->updateOrInsert(['fieldid' => $fieldId, 'relid' => $serviceId], ['value' => $publicIP]);
-    }
+    proxmox_custom_writeServiceField($serviceId, 'VMID', $vmid);
+    if ($publicIP !== null) { proxmox_custom_writeServiceField($serviceId, 'IP', $publicIP); }
 }
 
-/**
- * Saves the internal PVE password for a service (admin-only custom field).
- */
-function proxmox_custom_savePVEPassword($serviceId, $pvePassword)
-{
-    $field = Capsule::table('tblcustomfields')
-        ->where('type', 'product')
-        ->where('fieldname', 'PVEPassword')
-        ->first();
-
-    if ($field) {
-        Capsule::table('tblcustomfieldsvalues')->updateOrInsert(
-            ['fieldid' => $field->id, 'relid' => $serviceId],
-            ['value' => $pvePassword]
-        );
-    } else {
-        $fieldId = Capsule::table('tblcustomfields')->insertGetId([
-            'type'        => 'product',
-            'relid'       => 0,
-            'fieldname'   => 'PVEPassword',
-            'fieldtype'   => 'text',
-            'description' => 'Internal Proxmox user password (do not share)',
-            'adminonly'   => 'on',
-            'required'    => '0',
-            'showorder'   => '0',
-            'showinvoice' => '0',
-        ]);
-        Capsule::table('tblcustomfieldsvalues')->updateOrInsert(
-            ['fieldid' => $fieldId, 'relid' => $serviceId],
-            ['value' => $pvePassword]
-        );
-    }
-}
-
-/**
- * Retrieves the stored internal PVE password for a service.
- */
-function proxmox_custom_getPVEPassword($serviceId)
-{
-    $field = Capsule::table('tblcustomfields')
-        ->where('type', 'product')
-        ->where('fieldname', 'PVEPassword')
-        ->first();
-
-    if (!$field) {
-        return null;
-    }
-
-    $value = Capsule::table('tblcustomfieldsvalues')
-        ->where('fieldid', $field->id)
-        ->where('relid', $serviceId)
-        ->value('value');
-
-    return $value ?: null;
-}
-
-/**
- * Changes an existing Proxmox user's password by deleting and recreating the user.
- * The /access/password endpoint is not available with API tokens, so we use this workaround.
- * VM permissions are automatically re-assigned after recreation.
- */
-function proxmox_custom_changeUserPassword($hostname, $apiTokenID, $apiTokenSecret, $userid, $newPassword)
-{
-    // 1. Get the user's current VM permissions so we can restore them
-    $permissionsToRestore = [];
-    try {
-        $url = "https://{$hostname}/api2/json/access/acl";
-        $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_SSL_VERIFYPEER => false,
-            CURLOPT_SSL_VERIFYHOST => false,
-            CURLOPT_HTTPHEADER     => $headers,
-        ]);
-        $response = curl_exec($ch);
-        curl_close($ch);
-        $data = json_decode($response, true);
-        if (isset($data['data'])) {
-            foreach ($data['data'] as $acl) {
-                if (isset($acl['ugid']) && $acl['ugid'] === $userid && $acl['type'] === 'user') {
-                    $permissionsToRestore[] = ['path' => $acl['path'], 'roleid' => $acl['roleid']];
-                }
-            }
-        }
-    } catch (Exception $e) {
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Warning: could not read existing permissions', $e->getMessage(), null);
-    }
-
-    // 2. Delete the user
-    proxmox_custom_deleteUser($hostname, $apiTokenID, $apiTokenSecret, $userid);
-
-    // 3. Recreate with new password
-    proxmox_custom_createUser($hostname, $apiTokenID, $apiTokenSecret, $userid, $newPassword);
-
-    // 4. Re-assign permissions
-    foreach ($permissionsToRestore as $perm) {
-        try {
-            proxmox_custom_assignPermissions($hostname, $apiTokenID, $apiTokenSecret, $userid, $perm['path'], $perm['roleid']);
-        } catch (Exception $e) {
-            logModuleCall('proxmox_custom', __FUNCTION__, 'Warning: could not restore permission', ['path' => $perm['path'], 'error' => $e->getMessage()], null);
-        }
-    }
-
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Password changed via delete+recreate', ['userid' => $userid, 'permissions_restored' => count($permissionsToRestore)], null);
-    return true;
-}
-
-function proxmox_custom_createUser($hostname, $apiTokenID, $apiTokenSecret, $userid, $password)
-{
-    $url = "https://{$hostname}/api2/json/access/users";
-
-    $postFieldsArray = ['userid' => $userid, 'password' => $password, 'enable' => 1,];
-    $postFields = http_build_query($postFieldsArray, '', '&', PHP_QUERY_RFC3986);
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}", 'Content-Type: application/x-www-form-urlencoded',];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_POST => true,
-        CURLOPT_POSTFIELDS => $postFields,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER => $headers,
-    ]);
-
-    $response = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-    logModuleCall('proxmox_custom', 'Create User', ['URL' => $url, 'Post Fields' => '[omitted]',], ['Response' => $response, 'HTTP Code' => $httpCode, 'cURL Error' => $curlError,]);
-
-    if ($response === false) {
-        throw new Exception('Create user failed: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-    if ($httpCode >= 200 && $httpCode < 300) {
-        return true;
-    } else {
-        $errorMessage = isset($data['errors']) ? json_encode($data['errors']) : json_encode($data);
-        throw new Exception('Create user failed: ' . $errorMessage);
-    }
-}
-
-function proxmox_custom_assignPermissions($hostname, $apiTokenID, $apiTokenSecret, $userid, $path, $roleid)
-{
-    $url = "https://{$hostname}/api2/json/access/acl";
-
-    $postFieldsArray = ['path' => $path, 'users' => $userid, 'roles' => $roleid, 'propagate' => 0,];
-    $postFields = http_build_query($postFieldsArray, '', '&', PHP_QUERY_RFC3986);
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}", 'Content-Type: application/x-www-form-urlencoded',];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_CUSTOMREQUEST => 'PUT',
-        CURLOPT_POSTFIELDS => $postFields,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER => $headers,
-    ]);
-
-    $response = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-    logModuleCall('proxmox_custom', 'Assign Permissions', ['URL' => $url, 'Post Fields' => $postFieldsArray,], ['Response' => $response, 'HTTP Code' => $httpCode, 'cURL Error' => $curlError,]);
-
-    if ($response === false) {
-        throw new Exception('Assign permissions failed: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-    if ($httpCode >= 200 && $httpCode < 300) {
-        return true;
-    } else {
-        $errorMessage = isset($data['errors']) ? json_encode($data['errors']) : json_encode($data);
-        throw new Exception('Assign permissions failed: ' . $errorMessage);
-    }
-}
 
 function proxmox_custom_getUsedServiceIPs($excludeServiceId = 0)
 {
@@ -1722,179 +454,24 @@ function proxmox_custom_reserveServiceIP($serviceId, $publicIP)
         ->update(['dedicatedip' => $publicIP]);
 }
 
-function proxmox_custom_getAvailableMAC($serverId, $hostname, $apiTokenID, $apiTokenSecret, $node, $preferredMac = '', $strictPreferredMac = false, $preferredIP = '', $serviceId = 0)
+function proxmox_custom_getAvailableMAC($serverId, $hostname, $apiTokenID, $apiTokenSecret, $node, $preferredMac = '', $strictPreferredMac = false, $preferredIP = '', $serviceId = 0, $excludeVmid = 0)
 {
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Fetching Assigned IP Addresses from server configuration', ['serverId' => $serverId], null);
-
-    $serverDetails = Capsule::table('tblservers')->where('id', $serverId)->first();
-    if (!$serverDetails) {
-        throw new Exception('Server details not found.');
-    }
-
-    $assignedIPsRaw = $serverDetails->assignedips;
-    if (empty($assignedIPsRaw)) {
-        throw new Exception('No MAC addresses configured in the "Assigned IP Addresses" field.');
-    }
-
-    $preferredMac = strtolower(trim((string) $preferredMac));
-    $preferredIP = trim((string) $preferredIP);
-
-    $macPool = [];
-    $lines = explode("\n", $assignedIPsRaw);
-    foreach ($lines as $line) {
-        $line = trim($line);
-        if (empty($line)) {
-            continue;
-        }
-
-        // Parse MAC=IP | MAC=IP;Bridge | MAC=IP;Bridge,MTU | MAC=IP;Bridge,MTU,PrivateIP
-        //
-        // El cuarto campo es la IP PRIVADA que el DHCP le tiene reservada a esa MAC.
-        // Con eso el alta puede armar el ipset ipfilter-net0 y dejar el anti-spoofing
-        // por IP aplicado sin depender de ningun reconciliador externo.
-        if (strpos($line, '=') !== false) {
-            list($mac, $configData) = explode('=', $line, 2);
-            $mac = trim($mac);
-            $configData = trim($configData);
-
-            // Set defaults
-            $ip = $configData;
-            $bridge = 'vmbr1';
-            $mtu = null;
-            $privateIP = null;
-
-            if (strpos($configData, ';') !== false) {
-                list($ip, $bridgeData) = explode(';', $configData, 2);
-                $ip = trim($ip);
-                $bridgeData = trim($bridgeData);
-
-                if (strpos($bridgeData, ',') !== false) {
-                    $partes = explode(',', $bridgeData, 3);
-                    $bridge = trim($partes[0]);
-                    $mtu    = intval(trim($partes[1]));
-
-                    // Se valida aca: un typo en el pool que llegue al ipset deja al
-                    // VPS sin red. Si no es una IP valida, se ignora y queda sin ipfilter.
-                    if (isset($partes[2]) && filter_var(trim($partes[2]), FILTER_VALIDATE_IP)) {
-                        $privateIP = trim($partes[2]);
-                    }
-                } else {
-                    $bridge = $bridgeData;
-                }
-            }
-
-            $macPool[$mac] = [
-                'ip'        => $ip,
-                'bridge'    => $bridge,
-                'mtu'       => $mtu,
-                'privateIP' => $privateIP,
-            ];
-        } else {
-            $macPool[$line] = [
-                'ip'        => '',
-                'bridge'    => 'vmbr1',
-                'mtu'       => null,
-                'privateIP' => null,
-            ];
-        }
-    }
-
-    if (empty($macPool)) {
-        throw new Exception('MAC Address Pool is empty or invalid.');
-    }
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Parsed MAC-IP Pool', ['macPool' => $macPool], null);
-
-    // Cluster-wide MAC usage check to avoid duplicates on different nodes.
-    $usedMacs = proxmox_custom_getUsedMACs($hostname, $apiTokenID, $apiTokenSecret, $node);
-    $usedMacLookup = array_flip(array_map('strtolower', $usedMacs));
-    $usedIPs = proxmox_custom_getUsedServiceIPs((int) $serviceId);
-    $usedIPLookup = array_flip($usedIPs);
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Retrieved Used MAC Addresses', ['usedMacs' => $usedMacs], null);
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Retrieved Used Service IPs', ['usedIPs' => $usedIPs], null);
-
-    if ($preferredMac !== '') {
-        $preferredPoolMac = '';
-        foreach (array_keys($macPool) as $poolMac) {
-            if (strtolower($poolMac) === $preferredMac) {
-                $preferredPoolMac = $poolMac;
-                break;
-            }
-        }
-
-        if ($preferredPoolMac !== '') {
-            if (!isset($usedMacLookup[$preferredMac])) {
-                $details = $macPool[$preferredPoolMac];
-                if (empty($details['ip']) && $preferredIP !== '') {
-                    $details['ip'] = $preferredIP;
-                }
-                $candidateIP = strtolower(trim((string) $details['ip']));
-                if ($candidateIP !== '' && isset($usedIPLookup[$candidateIP])) {
-                    if ($strictPreferredMac) {
-                        throw new Exception("Preferred IP {$details['ip']} is already assigned to another service.");
-                    }
-                } else {
-                    if (!empty($serviceId) && $candidateIP !== '') {
-                        proxmox_custom_reserveServiceIP($serviceId, $details['ip']);
-                    }
-
-                    logModuleCall('proxmox_custom', __FUNCTION__, 'Using preferred MAC address', [
-                        'macAddress' => $preferredPoolMac,
-                        'publicIP' => $details['ip'],
-                        'bridge' => $details['bridge'],
-                        'mtu' => $details['mtu'],
-                        'privateIP' => $details['privateIP'],
-                    ], null);
-
-                    return [$preferredPoolMac, $details['ip'], $details['bridge'], $details['mtu'], $details['privateIP']];
-                }
-            }
-
-            if ($strictPreferredMac) {
-                throw new Exception("Preferred MAC {$preferredPoolMac} is already in use on the cluster.");
-            }
-        } elseif ($strictPreferredMac) {
-            throw new Exception("Preferred MAC {$preferredMac} is not present in the assigned MAC pool.");
-        }
-    }
-
-    foreach ($macPool as $mac => $details) {
-        if (!isset($usedMacLookup[strtolower($mac)])) {
-            $candidateIP = strtolower(trim((string) $details['ip']));
-            if ($candidateIP !== '' && isset($usedIPLookup[$candidateIP])) {
-                continue;
-            }
-
-            if (!empty($serviceId) && $candidateIP !== '') {
-                proxmox_custom_reserveServiceIP($serviceId, $details['ip']);
-            }
-
-            logModuleCall('proxmox_custom', __FUNCTION__, 'Found available MAC address', [
-                'macAddress' => $mac,
-                'publicIP' => $details['ip'],
-                'bridge' => $details['bridge'],
-                'mtu' => $details['mtu'],
-                'privateIP' => $details['privateIP'],
-            ], null);
-
-            return [$mac, $details['ip'], $details['bridge'], $details['mtu'], $details['privateIP']];
-        }
-    }
-
-    throw new Exception('No available MAC addresses in the pool.');
+    if ((int) $serviceId < 1) { throw new Exception('A service ID is required for durable network reservation.'); }
+    // One DB-wide pool lock also protects overlapping pools configured under different servers.
+    return proxmox_custom_withLock('network-pool', function () use ($serverId, $hostname, $apiTokenID, $apiTokenSecret, $node, $preferredMac, $strictPreferredMac, $preferredIP, $serviceId, $excludeVmid) {
+        return proxmox_custom_getAvailableMACLocked($serverId, $hostname, $apiTokenID, $apiTokenSecret, $node, $preferredMac, $strictPreferredMac, $preferredIP, $serviceId, $excludeVmid);
+    });
 }
 
 function proxmox_custom_extractMACFromNetValue($value)
 {
-    if (preg_match('/hwaddr=([0-9A-Fa-f:]+)/i', $value, $matches)) {
+    if (preg_match('/(?:^|,)(?:hwaddr|macaddr)=([0-9a-f]{2}(?::[0-9a-f]{2}){5})(?:,|$)/i', $value, $matches)) {
         return strtolower($matches[1]);
     }
-    if (preg_match('/macaddr=([0-9A-Fa-f:]+)/i', $value, $matches)) {
+    if (preg_match('/^[A-Za-z][A-Za-z0-9_-]*=([0-9a-f]{2}(?::[0-9a-f]{2}){5})(?:,|$)/i', $value, $matches)) {
         return strtolower($matches[1]);
     }
-    if (preg_match('/^(?:virtio|e1000|rtl8139|vmxnet3)=([0-9A-Fa-f:]+)/i', $value, $matches)) {
-        return strtolower($matches[1]);
-    }
-    if (preg_match('/^([0-9A-Fa-f:]{17})/', $value, $matches)) {
+    if (preg_match('/^([0-9a-f]{2}(?::[0-9a-f]{2}){5})(?:,|$)/i', $value, $matches)) {
         return strtolower($matches[1]);
     }
 
@@ -1925,171 +502,36 @@ function proxmox_custom_extractPrimaryMAC(array $vmConfig)
     return null;
 }
 
-function proxmox_custom_getUsedMACs($hostname, $apiTokenID, $apiTokenSecret, $node)
+function proxmox_custom_getUsedMACs($hostname, $apiTokenID, $apiTokenSecret, $node, $excludeVmid = 0)
 {
-    $url = "https://{$hostname}/api2/json/cluster/resources?type=vm";
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Get cluster VM list response', ['URL' => $url], ['httpCode' => $httpCode, 'Response' => $response, 'cURL Error' => $curlError]);
-
-    if ($response === false || $httpCode < 200 || $httpCode >= 300) {
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Cluster VM list unavailable, falling back to node scan', ['node' => $node, 'httpCode' => $httpCode], ['response' => $response, 'curlError' => $curlError]);
-        return proxmox_custom_getUsedMACsOnNode($hostname, $apiTokenID, $apiTokenSecret, $node);
+    // PVE inventory silently filters inaccessible VMs. Require inherited audit of all VM IDs.
+    $permissions = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'GET', '/access/permissions', ['path' => '/vms']);
+    if ((int) ($permissions['/vms']['VM.Audit'] ?? 0) !== 1) {
+        throw new Exception('Complete inherited VM.Audit permission on /vms is required for safe network allocation.');
     }
-
-    $data = json_decode($response, true);
-    if (!isset($data['data']) || !is_array($data['data'])) {
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Invalid cluster VM list response, falling back to node scan', ['node' => $node], $response);
-        return proxmox_custom_getUsedMACsOnNode($hostname, $apiTokenID, $apiTokenSecret, $node);
-    }
-
-    $usedMacs = [];
-    foreach ($data['data'] as $resource) {
-        if (!isset($resource['type']) || $resource['type'] !== 'qemu') {
-            continue;
-        }
-        if (empty($resource['node']) || !isset($resource['vmid'])) {
-            continue;
-        }
-
-        $resourceNode = $resource['node'];
-        $vmid = $resource['vmid'];
-
-        try {
-            $vmConfig = proxmox_custom_getVMConfig($hostname, $apiTokenID, $apiTokenSecret, $resourceNode, $vmid);
-        } catch (Exception $e) {
-            logModuleCall('proxmox_custom', __FUNCTION__, "Failed to get config for VMID {$vmid} on node {$resourceNode}", null, $e->getMessage());
-            continue;
-        }
-
-        foreach ($vmConfig as $key => $value) {
-            if (!preg_match('/^net\d+$/', $key)) {
-                continue;
-            }
-
-            $mac = proxmox_custom_extractMACFromNetValue($value);
-            if ($mac !== null) {
-                $usedMacs[] = $mac;
+    $resources = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'GET', '/cluster/resources', ['type' => 'vm']);
+    if (!is_array($resources)) { throw new Exception('Cluster inventory unavailable.'); }
+    $used = [];
+    foreach ($resources as $resource) {
+        if (!in_array($resource['type'] ?? '', ['qemu', 'lxc'], true) || (int) ($resource['vmid'] ?? 0) === (int) $excludeVmid) { continue; }
+        if (empty($resource['node']) || empty($resource['vmid'])) { throw new Exception('Incomplete cluster VM inventory.'); }
+        $config = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'GET', "/nodes/{$resource['node']}/{$resource['type']}/{$resource['vmid']}/config");
+        foreach ($config as $key => $value) {
+            if (preg_match('/^net\d+$/', $key)) {
+                $mac = proxmox_custom_extractMACFromNetValue($value);
+                if ($mac === null) { throw new Exception('Cannot verify an existing VM/container MAC; network allocation aborted.'); }
+                $used[] = $mac;
             }
         }
     }
-
-    $usedMacs = array_values(array_unique($usedMacs));
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Retrieved used MAC addresses', null, ['usedMacs' => $usedMacs]);
-    return $usedMacs;
+    return array_values(array_unique($used));
 }
 
-function proxmox_custom_getUsedMACsOnNode($hostname, $apiTokenID, $apiTokenSecret, $node)
-{
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu";
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Get node VM list response', ['URL' => $url], ['Response' => $response, 'cURL Error' => $curlError]);
-
-    if ($response === false) {
-        throw new Exception('Failed to retrieve node VM list: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-    if (!isset($data['data']) || !is_array($data['data'])) {
-        throw new Exception('Invalid response when retrieving node VM list.');
-    }
-
-    $usedMacs = [];
-    foreach ($data['data'] as $vm) {
-        if (!isset($vm['vmid'])) {
-            continue;
-        }
-        $vmid = $vm['vmid'];
-
-        try {
-            $vmConfig = proxmox_custom_getVMConfig($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
-        } catch (Exception $e) {
-            logModuleCall('proxmox_custom', __FUNCTION__, "Failed to get config for VMID {$vmid}", null, $e->getMessage());
-            continue;
-        }
-
-        foreach ($vmConfig as $key => $value) {
-            if (!preg_match('/^net\d+$/', $key)) {
-                continue;
-            }
-
-            $mac = proxmox_custom_extractMACFromNetValue($value);
-            if ($mac !== null) {
-                $usedMacs[] = $mac;
-            }
-        }
-    }
-
-    $usedMacs = array_values(array_unique($usedMacs));
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Retrieved used node MAC addresses', null, ['usedMacs' => $usedMacs]);
-    return $usedMacs;
-}
 
 function proxmox_custom_startVM($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid)
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/status/start";
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Starting VM', ['URL' => $url, 'vmid' => $vmid], null);
-
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_POST => true,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER => $headers,
-    ]);
-
-    $response = curl_exec($ch);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Start VM Response', ['Response' => $response, 'cURL Error' => $curlError], null);
-
-    if ($response === false) {
-        throw new Exception('Start VM failed: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-    if (isset($data['errors']) && !empty($data['errors'])) {
-        throw new Exception('Start VM failed: ' . json_encode($data['errors']));
-    }
-
-    if (isset($data['data'])) {
-        $upid = $data['data'];
-        proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
-    } else {
-        logModuleCall('proxmox_custom', __FUNCTION__, 'Could not retrieve task ID for start operation. Waiting for status change instead.', ['vmid' => $vmid], null);
-        proxmox_custom_waitForVMStatus($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, 'running');
-    }
-
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Start VM Success', ['vmid' => $vmid], null);
-    return true;
+    $upid = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'POST', proxmox_custom_vmPath($node, $vmid) . '/status/start');
+    return proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
 }
 
 function proxmox_custom_saveDedicatedIP($serviceId, $publicIP)
@@ -2102,109 +544,28 @@ function proxmox_custom_saveDedicatedIP($serviceId, $publicIP)
 
 function proxmox_custom_getVMConfig($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid)
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/config";
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Get VM Config Response', ['Response' => $response, 'cURL Error' => $curlError], null);
-
-    if ($response === false) {
-        throw new Exception('Failed to retrieve VM config: ' . $curlError);
-    }
-    $data = json_decode($response, true);
-    if ($httpCode >= 200 && $httpCode < 300 && isset($data['data'])) {
-        return $data['data'];
-    } else {
-        throw new Exception('Failed to retrieve VM config: Invalid response');
-    }
+    $config = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'GET', proxmox_custom_vmPath($node, $vmid) . '/config');
+    if (!is_array($config)) { throw new RuntimeException('Invalid VM configuration response.'); }
+    return $config;
 }
 
-function proxmox_custom_resizeDisk($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $disk, $increaseSize)
+function proxmox_custom_resizeDisk($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $disk, $targetSizeGB)
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/resize";
-
-    $postFieldsArray = ['disk' => $disk, 'size' => "+{$increaseSize}G",];
-    $postFields = http_build_query($postFieldsArray);
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}", 'Content-Type: application/x-www-form-urlencoded',];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_CUSTOMREQUEST  => 'PUT',
-        CURLOPT_POSTFIELDS     => $postFields,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Resize Disk Response', ['URL' => $url, 'Post Fields' => $postFieldsArray, 'Response' => $response, 'HTTP Code' => $httpCode, 'cURL Error' => $curlError], null);
-
-    if ($response === false) {
-        throw new Exception('Resize Disk failed: ' . $curlError);
-    }
-    $data = json_decode($response, true);
-    if ($httpCode >= 200 && $httpCode < 300) {
-        if (isset($data['data'])) {
-            $upid = $data['data'];
-            proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
-        }
-        return true;
-    } else {
-        $errorMessage = isset($data['errors']) ? json_encode($data['errors']) : json_encode($data);
-        throw new Exception('Resize Disk failed: ' . $errorMessage);
-    }
+    if ($disk !== 'scsi0' || !is_numeric($targetSizeGB) || $targetSizeGB <= 0) { throw new Exception('Invalid target disk size.'); }
+    $path = "/nodes/{$node}/qemu/{$vmid}";
+    $current = proxmox_custom_diskSizeGB(proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'GET', $path . '/config'));
+    if ($current > $targetSizeGB) { throw new Exception('Existing disk exceeds requested size; shrinking is unsupported.'); }
+    if ($current == $targetSizeGB) { return true; }
+    $upid = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'PUT', $path . '/resize', ['disk' => $disk, 'size' => $targetSizeGB . 'G']);
+    if (is_string($upid) && strpos($upid, 'UPID:') === 0) { proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid); }
+    $actual = proxmox_custom_diskSizeGB(proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'GET', $path . '/config'));
+    if ($actual != $targetSizeGB) { throw new Exception('Disk resize did not reach the contracted size.'); }
+    return true;
 }
 
-// NOTE: The endpoint /cloudinit/generate does not seem to exist in the standard Proxmox API.
-// This function assumes it's a custom endpoint. It has been modified to poll a task ID if one is returned.
 function proxmox_custom_regenerateCloudInit($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid)
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/cloudinit/generate";
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_POST           => true,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Regenerate Cloud-Init Response', ['Response' => $response, 'cURL Error' => $curlError], null);
-
-    if ($response === false) {
-        throw new Exception('Regenerate Cloud-Init failed: ' . $curlError);
-    }
-    $data = json_decode($response, true);
-    if (isset($data['errors']) && !empty($data['errors'])) {
-        throw new Exception('Regenerate Cloud-Init failed: ' . json_encode($data['errors']));
-    }
-    
-    // If this custom endpoint returns a task ID, wait for it.
-    if (isset($data['data'])) {
-        $upid = $data['data'];
-        proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
-    }
-
+    proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'PUT', proxmox_custom_vmPath($node, $vmid) . '/cloudinit');
     return true;
 }
 
@@ -2223,71 +584,29 @@ function proxmox_custom_waitForVMStatus($hostname, $apiTokenID, $apiTokenSecret,
 
 function proxmox_custom_getVMStatus($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid)
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/status/current";
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-
-    if ($response === false) {
-        throw new Exception('Failed to retrieve VM status: ' . $curlError);
-    }
-    $data = json_decode($response, true);
-    if (isset($data['data']['status'])) {
-        return $data['data']['status'];
-    } else {
-        throw new Exception('Failed to retrieve VM status: Invalid response');
-    }
+    $status = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'GET', proxmox_custom_vmPath($node, $vmid) . '/status/current');
+    if (!in_array($status['status'] ?? '', ['running','stopped'], true)) { throw new RuntimeException('Invalid VM status response.'); }
+    return $status['status'];
 }
 
 function proxmox_custom_getPendingChanges($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid)
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/pending";
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-
-    if ($response === false) {
-        throw new Exception('Failed to retrieve pending changes: ' . $curlError);
-    }
-    $data = json_decode($response, true);
-    if (isset($data['data'])) {
-        return $data['data'];
-    } else {
-        throw new Exception('Failed to retrieve pending changes: Invalid response');
-    }
+    return proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'GET', proxmox_custom_vmPath($node, $vmid) . '/pending');
 }
 
 function proxmox_custom_getVMID($serviceId)
 {
-    $field = Capsule::table('tblcustomfields')->where('type', 'product')->where('fieldname', 'VMID')->first();
-    if (!$field) {
-        throw new Exception('VMID custom field not found.');
+    proxmox_custom_ensureProvisioningTable();
+    $record = Capsule::table('mod_proxmox_provisioning')->where('service_id', (int) $serviceId)->first();
+    if ($record) { $vmid = $record->vmid; }
+    else {
+        $field = proxmox_custom_serviceField($serviceId, 'VMID');
+        if (!$field || !(int) $field->adminonly) { throw new RuntimeException('VMID must be an administrator-only field. Complete the migration first.'); }
+        $value = Capsule::table('tblcustomfieldsvalues')->where('fieldid', $field->id)->where('relid', (int) $serviceId)->first();
+        $vmid = $value->value ?? '';
     }
-    $value = Capsule::table('tblcustomfieldsvalues')->where('fieldid', $field->id)->where('relid', $serviceId)->first();
-    if (!$value || empty($value->value)) {
-        throw new Exception('VMID not found for service ID ' . $serviceId);
-    }
-    return $value->value;
+    if (!ctype_digit((string) $vmid) || (int) $vmid < 100 || (int) $vmid > 999999999) { throw new RuntimeException('Invalid or missing VMID for this service.'); }
+    return (int) $vmid;
 }
 
 function proxmox_custom_updateServiceDetails($serviceId, $userId, $publicIP, $hostnameSuffix = '.vps.example.com')
@@ -2302,13 +621,11 @@ function proxmox_custom_updateServiceDetails($serviceId, $userId, $publicIP, $ho
 
 function proxmox_custom_GetOption(array $params, $id, $default = null)
 {
-    foreach ($params['configoptions'] as $optionName => $value) {
-        $optionId = strpos($optionName, '|') !== false ? explode('|', $optionName, 2)[0] : $optionName;
-        if ($optionId === $id) return $value;
-    }
-    foreach ($params['customfields'] as $fieldName => $value) {
-        $fieldId = strpos($fieldName, '|') !== false ? explode('|', $fieldName, 2)[0] : $fieldName;
-        if ($fieldId === $id) return $value;
+    // Only WHMCS-resolved paid resource options may override administrator settings.
+    if (in_array($id, ['TemplateID', 'CPUCores', 'RAM', 'DiskSize', 'NetworkSpeed'], true)) {
+        foreach (($params['configoptions'] ?? []) as $optionName => $value) {
+            if (explode('|', $optionName, 2)[0] === $id) { return $value; }
+        }
     }
     $options = proxmox_custom_ConfigOptions();
     $i = 0;
@@ -2326,49 +643,11 @@ function proxmox_custom_GetOption(array $params, $id, $default = null)
 
 function proxmox_custom_setNetworkSpeed($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $networkSpeed)
 {
-    $vmConfig = proxmox_custom_getVMConfig($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
-    if (!isset($vmConfig['net0'])) {
-        throw new Exception('Network interface net0 not found in VM configuration.');
-    }
-    $currentNet0 = $vmConfig['net0'];
-    $newNet0 = preg_replace('/(,|^)rate=\d+(\.\d+)?/', '', $currentNet0);
-    $newNet0 .= ",rate={$networkSpeed}";
-
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/config";
-    $params = ['net0' => $newNet0];
-    $postFields = http_build_query($params);
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}", 'Content-Type: application/x-www-form-urlencoded',];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_CUSTOMREQUEST  => 'PUT',
-        CURLOPT_POSTFIELDS     => $postFields,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-    logModuleCall('proxmox_custom', __FUNCTION__, ['URL' => $url, 'Post Fields' => $params, 'Response' => $response, 'HTTP Code' => $httpCode, 'cURL Error' => $curlError,], null, null);
-
-    if ($response === false) {
-        throw new Exception('Failed to set network speed: ' . $curlError);
-    }
-    $data = json_decode($response, true);
-    if ($httpCode >= 200 && $httpCode < 300) {
-        if (isset($data['data'])) {
-            $upid = $data['data'];
-            proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
-        }
-        return true;
-    } else {
-        $errorMessage = isset($data['errors']) ? json_encode($data['errors']) : json_encode($data);
-        throw new Exception('Failed to set network speed: ' . $errorMessage);
-    }
+    $config = proxmox_custom_getVMConfig($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
+    if (!isset($config['net0']) || !is_numeric($networkSpeed) || $networkSpeed <= 0) { throw new RuntimeException('Invalid network speed or missing net0.'); }
+    $network = preg_replace('/,rate=[^,]*/', '', $config['net0']) . ',rate=' . (float) $networkSpeed;
+    proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'PUT', proxmox_custom_vmPath($node,$vmid).'/config', ['net0'=>$network]);
+    return true;
 }
 
 // --- ADMIN AREA FUNCTIONS --- //
@@ -2395,7 +674,6 @@ function proxmox_custom_AdminCustomButtonArray()
         "Start VM" => "Start",
         "Stop VM"  => "Stop",
         "Reboot VM" => "Reboot",
-        "Fix Permissions" => "FixPermissions",
     ];
 }
 
@@ -2404,114 +682,17 @@ function proxmox_custom_AdminCustomButtonArray()
 
 function proxmox_custom_FixPermissions(array $params)
 {
-    try {
-        $serviceId      = (int) $params['serviceid'];
-        $serverHostname = $params['serverhostname'];
-        $apiTokenID     = $params['serverusername'];
-        $apiTokenSecret = $params['serverpassword'];
-        $nodeConfigured = $params['configoption2'];
-        $userId         = $params['userid'];
-        $proxmoxUserID  = 'client' . $userId . '@pve';
-        $roleid         = 'PVEVMUser';
-
-        $vmid = proxmox_custom_getVMID($serviceId);
-        $node = proxmox_custom_resolveVMNode($serverHostname, $apiTokenID, $apiTokenSecret, $vmid, $nodeConfigured);
-        $path = "/vms/{$vmid}";
-
-        $hosting = Capsule::table('tblhosting')->where('id', $serviceId)->first(['domainstatus']);
-        $serviceStatus = $hosting
-            ? strtolower(trim((string) $hosting->domainstatus))
-            : strtolower(trim((string) ($params['domainstatus'] ?? ($params['status'] ?? ''))));
-
-        if ($serviceStatus === 'suspended') {
-            try {
-                proxmox_custom_removePermissions($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $path, $roleid);
-            } catch (Exception $e) {
-                // If ACL entry is already missing, treat it as already fixed.
-                if (!preg_match('/not\\s+found|does\\s+not\\s+exist|no\\s+such/i', $e->getMessage())) {
-                    throw $e;
-                }
-            }
-
-            logModuleCall('proxmox_custom', __FUNCTION__, [
-                'serviceId' => $serviceId,
-                'vmid' => $vmid,
-                'node' => $node,
-                'status' => $serviceStatus,
-                'action' => 'remove_acl',
-            ], null, null);
-            return 'success';
-        }
-
-        if ($serviceStatus === 'active') {
-            $userExists = proxmox_custom_userExists($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID);
-            if (!$userExists) {
-                $pvePassword = proxmox_custom_getPVEPassword($serviceId);
-                if (empty($pvePassword)) {
-                    $pvePassword = bin2hex(random_bytes(16));
-                    proxmox_custom_savePVEPassword($serviceId, $pvePassword);
-                }
-
-                proxmox_custom_createUser($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $pvePassword);
-            }
-
-            try {
-                proxmox_custom_removePermissions($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $path, $roleid);
-            } catch (Exception $e) {
-                // Non-fatal for reapply path; assignment below is authoritative.
-                logModuleCall('proxmox_custom', __FUNCTION__, 'Pre-clean ACL remove failed (continuing)', $e->getMessage(), null);
-            }
-
-            proxmox_custom_assignPermissions($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $path, $roleid);
-            logModuleCall('proxmox_custom', __FUNCTION__, [
-                'serviceId' => $serviceId,
-                'vmid' => $vmid,
-                'node' => $node,
-                'status' => $serviceStatus,
-                'action' => 'reapply_acl',
-            ], null, null);
-            return 'success';
-        }
-
-        return "Error: Service status '{$serviceStatus}' is not supported. Use Active or Suspended.";
-    } catch (Exception $e) {
-        logModuleCall('proxmox_custom', __FUNCTION__, ['serviceid' => $params['serviceid']], $e->getMessage(), $e->getTraceAsString());
-        return 'Error: ' . $e->getMessage();
-    }
+    return 'Direct Proxmox client permissions are no longer granted. Follow the console gateway migration guide.';
 }
 
 function proxmox_custom_Start(array $params)
 {
-    try {
-        $serverHostname = $params['serverhostname'];
-        $apiTokenID     = $params['serverusername'];
-        $apiTokenSecret = $params['serverpassword'];
-        $nodeConfigured = $params['configoption2'];
-        $serviceId      = $params['serviceid'];
-        $vmid = proxmox_custom_getVMID($serviceId);
-        $node = proxmox_custom_resolveVMNode($serverHostname, $apiTokenID, $apiTokenSecret, $vmid, $nodeConfigured);
-        proxmox_custom_startVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
-        return 'success';
-    } catch (Exception $e) {
-        return 'Error: ' . $e->getMessage();
-    }
+    return proxmox_custom_serviceAction($params, 'Start');
 }
 
 function proxmox_custom_Stop(array $params)
 {
-    try {
-        $serverHostname = $params['serverhostname'];
-        $apiTokenID     = $params['serverusername'];
-        $apiTokenSecret = $params['serverpassword'];
-        $nodeConfigured = $params['configoption2'];
-        $serviceId      = $params['serviceid'];
-        $vmid = proxmox_custom_getVMID($serviceId);
-        $node = proxmox_custom_resolveVMNode($serverHostname, $apiTokenID, $apiTokenSecret, $vmid, $nodeConfigured);
-        proxmox_custom_stopVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
-        return 'success';
-    } catch (Exception $e) {
-        return 'Error: ' . $e->getMessage();
-    }
+    return proxmox_custom_serviceAction($params, 'Stop');
 }
 
 function proxmox_custom_ClientArea(array $params)
@@ -2550,11 +731,13 @@ function proxmox_custom_ClientArea(array $params)
         $errorMessage = $e->getMessage();
     }
 
+    if (empty($_SESSION['proxmox_custom_csrf'])) { $_SESSION['proxmox_custom_csrf'] = bin2hex(random_bytes(32)); }
     $consoleEnabled = proxmox_custom_GetOption($params, 'EnableConsole', '') === 'on';
 
     return [
-        'tabOverviewReplacementTemplate' => 'templates/clientarea.tpl',
-        'templateVariables'              => [
+        'templatefile' => 'clientarea',
+        'vars' => [
+            'proxmoxCsrf' => $_SESSION['proxmox_custom_csrf'],
             'vmStatus'        => ucfirst($vmStatus),
             'cpuUsage'        => $cpuUsage,
             'ramUsage'        => $ramUsage,
@@ -2562,80 +745,22 @@ function proxmox_custom_ClientArea(array $params)
             'publicIP'        => $publicIP,
             'serviceid'       => $params['serviceid'],
             'errorMessage'    => $errorMessage,
-            'rrdData'         => json_encode($rrdData),
+            'rrdData'         => json_encode($rrdData, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT),
             'consoleEnabled'  => $consoleEnabled,
-            'vmid'            => $vmid,
-            'node'            => $node,
-            'serverHostname'  => $serverHostname,
         ],
     ];
 }
 
 function proxmox_custom_getVMRRDData($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $timeframe = 'hour')
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/rrddata?timeframe={$timeframe}";
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($response === false) {
-        throw new Exception('Failed to retrieve VM RRD data: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-
-    if ($httpCode >= 200 && $httpCode < 300 && isset($data['data'])) {
-        return $data['data'];
-    } else {
-        $errorMessage = isset($data['errors']) ? json_encode($data['errors']) : 'Invalid response';
-        throw new Exception('Failed to retrieve VM RRD data: ' . $errorMessage);
-    }
+    return proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'GET', proxmox_custom_vmPath($node, $vmid) . '/rrddata', ['timeframe'=>$timeframe]);
 }
 
 function proxmox_custom_getVMResourceUsage($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid)
 {
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/status/current";
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($response === false) {
-        throw new Exception('Failed to retrieve VM resource usage: ' . $curlError);
-    }
-    $data = json_decode($response, true);
-    if ($httpCode >= 200 && $httpCode < 300 && isset($data['data'])) {
-        $statusData = $data['data'];
-        $cpuUsage = round(($statusData['cpu'] ?? 0) * 100, 2);
-        $ramUsageBytes = $statusData['mem'] ?? 0;
-        $ramTotalBytes = $statusData['maxmem'] ?? 0;
-        $ramUsageMB = round($ramUsageBytes / (1024 * 1024), 2);
-        $ramTotalMB = round($ramTotalBytes / (1024 * 1024), 2);
-        return ['cpu' => $cpuUsage, 'mem' => $ramUsageMB, 'maxmem' => $ramTotalMB, 'status' => $statusData['status'] ?? 'unknown',];
-    } else {
-        throw new Exception("Failed to retrieve VM resource usage (HTTP {$httpCode}): " . ($response ?: 'No response'));
-    }
+    $status = proxmox_custom_apiRequest($hostname,$apiTokenID,$apiTokenSecret,'GET',proxmox_custom_vmPath($node,$vmid).'/status/current');
+    return ['cpu'=>round(($status['cpu']??0)*100,2), 'mem'=>round(($status['mem']??0)/1048576,2),
+        'maxmem'=>round(($status['maxmem']??0)/1048576,2), 'status'=>$status['status']??'unknown'];
 }
 
 function proxmox_custom_getPublicIP($serviceId)
@@ -2645,7 +770,7 @@ function proxmox_custom_getPublicIP($serviceId)
         return $hosting->dedicatedip;
     }
 
-    $field = Capsule::table('tblcustomfields')->where('type', 'product')->where('fieldname', 'IP')->first();
+    $field = proxmox_custom_serviceField($serviceId, 'IP');
     if ($field) {
         $value = Capsule::table('tblcustomfieldsvalues')->where('fieldid', $field->id)->where('relid', $serviceId)->first();
         if ($value && !empty($value->value)) {
@@ -2655,35 +780,412 @@ function proxmox_custom_getPublicIP($serviceId)
     return 'Unknown';
 }
 
-function proxmox_custom_ClientAreaCustomButtonArray()
+function proxmox_custom_ClientAreaAllowedFunctions()
 {
-    return [
-        "Start VM"         => "Start",
-        "Stop VM"          => "Stop",
-        "Reboot VM"        => "Reboot",
-        "Console"          => "Console",
-        "Reinstall Server" => "Reinstall",
-    ];
+    // The module template supplies POST forms with a session-bound nonce.
+    return ['Start', 'Stop', 'Reboot', 'Console', 'Reinstall'];
 }
 
 function proxmox_custom_GoToPanel(array $params)
 {
-    $serverHostname = $params['serverhostname'];
-
-    // Append the default Proxmox port if it's not already in the hostname
-    if (strpos($serverHostname, ':') === false) {
-        $serverHostname .= ':8006';
-    }
-
-    $panelUrl = "https://{$serverHostname}/";
-
-    return [
-        'act' => 'redirect',
-        'url' => $panelUrl,
-    ];
+    return 'Direct Proxmox panel access is disabled. Open Console from your service page.';
 }
 
 function proxmox_custom_Reboot(array $params)
+{
+    return proxmox_custom_serviceAction($params, 'Reboot');
+}
+
+function proxmox_custom_rebootVM($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid)
+{
+    $upid = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'POST', proxmox_custom_vmPath($node, $vmid) . '/status/reboot');
+    return proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
+}
+
+function proxmox_custom_Console(array $params)
+{
+    try {
+        $location = proxmox_custom_withLock('service:' . (int) $params['serviceid'], function () use ($params) {
+            proxmox_custom_requireClientAction($params, true);
+            proxmox_custom_assertVmOwnership($params);
+            $origin = getenv('CONSOLE_PUBLIC_ORIGIN');
+            if (!$origin) { throw new RuntimeException('Console gateway is not configured.'); }
+            $origin = proxmox_custom_httpsOrigin($origin);
+            $vmid = proxmox_custom_getVMID($params['serviceid']);
+            $node = proxmox_custom_resolveVMNode($params['serverhostname'],$params['serverusername'],$params['serverpassword'],$vmid);
+            if (!proxmox_custom_isVMRunning($params['serverhostname'],$params['serverusername'],$params['serverpassword'],$node,$vmid)) {
+                throw new RuntimeException('Start the VM before opening its console.');
+            }
+            return $origin . '/#' . proxmox_custom_consoleGrant($params,$node,$vmid);
+        });
+        header('Cache-Control: no-store');
+        header('Referrer-Policy: no-referrer');
+        header('Location: '.$location, true, 303);
+        exit;
+    } catch (Throwable $e) { return 'Error: '.$e->getMessage(); }
+}
+
+
+function proxmox_custom_Reinstall(array $params)
+{
+    return proxmox_custom_serviceAction($params, 'Reinstall');
+}
+
+function proxmox_custom_getLastReinstallTime($serviceId)
+{
+    $field = proxmox_custom_serviceField($serviceId, 'Last Reinstall Time');
+    if (!$field) {
+        return null;
+    }
+    $value = Capsule::table('tblcustomfieldsvalues')->where('fieldid', $field->id)->where('relid', $serviceId)->first();
+    if ($value && !empty($value->value)) {
+        return (int)$value->value;
+    }
+    return null;
+}
+
+function proxmox_custom_setLastReinstallTime($serviceId, $timestamp)
+{
+    proxmox_custom_writeServiceField($serviceId, 'Last Reinstall Time', $timestamp);
+}
+/**
+ * Resolve the current node of a VM from the cluster view.
+ * Fails closed if the cluster cannot resolve the VM.
+ */
+function proxmox_custom_resolveVMNode($hostname, $apiTokenID, $apiTokenSecret, $vmid, $fallbackNode = null)
+{
+    foreach (proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'GET', '/cluster/resources', ['type'=>'vm']) as $vm) {
+        if (($vm['type'] ?? '') === 'qemu' && (int) ($vm['vmid'] ?? 0) === (int) $vmid && !empty($vm['node'])) {
+            proxmox_custom_vmPath($vm['node'], $vmid);
+            return $vm['node'];
+        }
+    }
+    throw new RuntimeException('VM was not found in the cluster.');
+}
+
+
+function proxmox_custom_SuspendAccountLocked(array $params)
+{
+    $serviceId      = $params['serviceid'];
+    $serverHostname = $params['serverhostname'];
+    $apiTokenID     = $params['serverusername'];
+    $apiTokenSecret = $params['serverpassword'];
+    $nodeConfigured = $params['configoption2'];
+    $roleid = 'PVEVMUser';
+
+    $vmid = proxmox_custom_getVMID($serviceId);
+    $node = proxmox_custom_resolveVMNode($serverHostname, $apiTokenID, $apiTokenSecret, $vmid, $nodeConfigured);
+
+    $userId        = $params['userid'];
+    $proxmoxUserID = 'client' . $userId . '@pve';
+
+    try {
+        // This function now waits for the task to complete
+        proxmox_custom_stopVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
+
+        $path = "/vms/{$vmid}";
+        if (proxmox_custom_userExists($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID)) {
+            proxmox_custom_removePermissions($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $path, $roleid);
+        }
+
+        return 'success';
+    } catch (Exception $e) {
+        logModuleCall('proxmox_custom', __FUNCTION__, ['serviceid' => $serviceId], $e->getMessage(), null);
+        return 'Error: ' . $e->getMessage();
+    }
+}
+
+
+function proxmox_custom_UnsuspendAccountLocked(array $params)
+{
+    $serviceId      = $params['serviceid'];
+    $serverHostname = $params['serverhostname'];
+    $apiTokenID     = $params['serverusername'];
+    $apiTokenSecret = $params['serverpassword'];
+    $nodeConfigured = $params['configoption2'];
+
+    $vmid = proxmox_custom_getVMID($serviceId);
+    $node = proxmox_custom_resolveVMNode($serverHostname, $apiTokenID, $apiTokenSecret, $vmid, $nodeConfigured);
+
+    $userId        = $params['userid'];
+    $proxmoxUserID = 'client' . $userId . '@pve';
+
+    try {
+        $path   = "/vms/{$vmid}";
+        $roleid = 'PVEVMUser';
+
+        // This function now waits for the task to complete
+        proxmox_custom_startVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
+
+        return 'success';
+    } catch (Exception $e) {
+        logModuleCall('proxmox_custom', __FUNCTION__, ['serviceid' => $serviceId], $e->getMessage(), null);
+        return 'Error: ' . $e->getMessage();
+    }
+}
+
+
+function proxmox_custom_TerminateAccountLocked(array $params)
+{
+    $serviceId      = $params['serviceid'];
+    $serverHostname = $params['serverhostname'];
+    $apiTokenID     = $params['serverusername'];
+    $apiTokenSecret = $params['serverpassword'];
+    $nodeConfigured = $params['configoption2'];
+    $roleid         = 'PVEVMUser';
+
+    $vmid = proxmox_custom_getVMID($serviceId);
+    $node = proxmox_custom_resolveVMNode($serverHostname, $apiTokenID, $apiTokenSecret, $vmid, $nodeConfigured);
+
+    $userId        = $params['userid'];
+    $proxmoxUserID = 'client' . $userId . '@pve';
+
+    try {
+        $isRunning = proxmox_custom_isVMRunning($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
+        if ($isRunning) {
+            // This function now waits for the task to complete
+            proxmox_custom_stopVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
+            logModuleCall('proxmox_custom', __FUNCTION__, 'Stopped VM', ['vmid' => $vmid], null);
+        }
+
+        $userExists = proxmox_custom_userExists($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID);
+        logModuleCall('proxmox_custom', __FUNCTION__, 'Checked User Existence', ['proxmoxUserID' => $proxmoxUserID, 'userExists' => $userExists], null);
+        if ($userExists) {
+            $path = "/vms/{$vmid}";
+            proxmox_custom_removePermissions($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $path, $roleid);
+            logModuleCall('proxmox_custom', __FUNCTION__, 'Removed Permissions', ['proxmoxUserID' => $proxmoxUserID, 'path' => $path, 'roleid' => $roleid], null);
+        } else {
+            logModuleCall('proxmox_custom', __FUNCTION__, 'User Does Not Exist, Skipping Remove Permissions', ['proxmoxUserID' => $proxmoxUserID], null);
+        }
+
+        // This function now waits for the task to complete
+        proxmox_custom_destroyVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
+        logModuleCall('proxmox_custom', __FUNCTION__, 'Destroyed VM', ['vmid' => $vmid], null);
+
+        if (empty($params['__reinstall'])) {
+            proxmox_custom_ensureProvisioningTable();
+            Capsule::table('mod_proxmox_provisioning')->where('service_id', $serviceId)->delete();
+        }
+        return 'success';
+    } catch (Exception $e) {
+        logModuleCall('proxmox_custom', __FUNCTION__, ['serviceid' => $serviceId], $e->getMessage(), null);
+        return 'Error: ' . $e->getMessage();
+    }
+}
+
+
+function proxmox_custom_getAvailableMACLocked($serverId, $hostname, $apiTokenID, $apiTokenSecret, $node, $preferredMac = '', $strictPreferredMac = false, $preferredIP = '', $serviceId = 0, $excludeVmid = 0)
+{
+    logModuleCall('proxmox_custom', __FUNCTION__, 'Fetching Assigned IP Addresses from server configuration', ['serverId' => $serverId], null);
+
+    $serverDetails = Capsule::table('tblservers')->where('id', $serverId)->first();
+    if (!$serverDetails) {
+        throw new Exception('Server details not found.');
+    }
+
+    $assignedIPsRaw = $serverDetails->assignedips;
+    if (empty($assignedIPsRaw)) {
+        throw new Exception('No MAC addresses configured in the "Assigned IP Addresses" field.');
+    }
+
+    $preferredMac = strtolower(trim((string) $preferredMac));
+    $preferredIP = trim((string) $preferredIP);
+
+    $macPool = [];
+    $lines = explode("\n", $assignedIPsRaw);
+    foreach ($lines as $line) {
+        $line = trim($line);
+        if (empty($line)) {
+            continue;
+        }
+
+        // Parse MAC=IP | MAC=IP;Bridge | MAC=IP;Bridge,MTU | MAC=IP;Bridge,MTU,PrivateIP
+        //
+        // El cuarto campo es la IP PRIVADA que el DHCP le tiene reservada a esa MAC.
+        // Con eso el alta puede armar el ipset ipfilter-net0 y dejar el anti-spoofing
+        // por IP aplicado sin depender de ningun reconciliador externo.
+        if (strpos($line, '=') !== false) {
+            list($mac, $configData) = explode('=', $line, 2);
+            $mac = strtolower(trim($mac));
+            $configData = trim($configData);
+
+            // Set defaults
+            $ip = $configData;
+            $bridge = 'vmbr1';
+            $mtu = null;
+            $privateIP = null;
+
+            if (strpos($configData, ';') !== false) {
+                list($ip, $bridgeData) = explode(';', $configData, 2);
+                $ip = trim($ip);
+                $bridgeData = trim($bridgeData);
+
+                if (strpos($bridgeData, ',') !== false) {
+                    $partes = explode(',', $bridgeData, 3);
+                    $bridge = trim($partes[0]);
+                    $mtu    = trim($partes[1]) === '' ? null : (ctype_digit(trim($partes[1])) ? (int) trim($partes[1]) : -1);
+
+                    // Se valida aca: un typo en el pool que llegue al ipset deja al
+                    // VPS sin red. Si no es una IP valida, se ignora y queda sin ipfilter.
+                    if (isset($partes[2]) && trim($partes[2]) !== '') {
+                        $privateIP = trim($partes[2]);
+                    }
+                } else {
+                    $bridge = $bridgeData;
+                }
+            }
+
+            $macPool[$mac] = [
+                'ip'        => $ip,
+                'bridge'    => $bridge,
+                'mtu'       => $mtu,
+                'privateIP' => $privateIP,
+            ];
+        } else {
+            $macPool[$line] = [
+                'ip'        => '',
+                'bridge'    => 'vmbr1',
+                'mtu'       => null,
+                'privateIP' => null,
+            ];
+        }
+    }
+
+    foreach ($macPool as $mac => $entry) {
+        proxmox_custom_validateNetwork([$mac, $entry['ip'], $entry['bridge'], $entry['mtu'], $entry['privateIP']]);
+    }
+
+    if (empty($macPool)) {
+        throw new Exception('MAC Address Pool is empty or invalid.');
+    }
+    logModuleCall('proxmox_custom', __FUNCTION__, 'Parsed MAC-IP Pool', ['macPool' => $macPool], null);
+
+    // Cluster-wide MAC usage check to avoid duplicates on different nodes.
+    $usedMacs = proxmox_custom_getUsedMACs($hostname, $apiTokenID, $apiTokenSecret, $node, $excludeVmid);
+    $usedMacLookup = array_flip(array_map('strtolower', $usedMacs));
+    $usedIPs = proxmox_custom_getUsedServiceIPs((int) $serviceId);
+    $usedIPLookup = array_flip($usedIPs);
+    foreach (Capsule::table('mod_proxmox_provisioning')->where('service_id', '!=', (int) $serviceId)->get() as $reservation) {
+        $reserved = json_decode($reservation->network ?? '', true);
+        if (is_array($reserved)) {
+            $usedMacLookup[strtolower($reserved[0])] = true;
+            $usedIPLookup[strtolower($reserved[1])] = true;
+        }
+    }
+
+    logModuleCall('proxmox_custom', __FUNCTION__, 'Retrieved Used MAC Addresses', ['usedMacs' => $usedMacs], null);
+    logModuleCall('proxmox_custom', __FUNCTION__, 'Retrieved Used Service IPs', ['usedIPs' => $usedIPs], null);
+
+    if ($preferredMac !== '') {
+        $preferredPoolMac = '';
+        foreach (array_keys($macPool) as $poolMac) {
+            if (strtolower($poolMac) === $preferredMac) {
+                $preferredPoolMac = $poolMac;
+                break;
+            }
+        }
+
+        if ($preferredPoolMac !== '') {
+            if (!isset($usedMacLookup[$preferredMac])) {
+                $details = $macPool[$preferredPoolMac];
+                if (empty($details['ip']) && $preferredIP !== '') {
+                    $details['ip'] = $preferredIP;
+                }
+                if ($strictPreferredMac && $preferredIP !== '' && $details['ip'] !== $preferredIP) { throw new Exception('Preferred IP differs from the configured MAC pool; refusing to change identity.'); }
+                $candidateIP = strtolower(trim((string) $details['ip']));
+                if ($candidateIP !== '' && isset($usedIPLookup[$candidateIP])) {
+                    if ($strictPreferredMac) {
+                        throw new Exception("Preferred IP {$details['ip']} is already assigned to another service.");
+                    }
+                } else {
+                    if (!empty($serviceId) && $candidateIP !== '') {
+                        proxmox_custom_reserveNetwork($serviceId, [$preferredPoolMac, $details['ip'], $details['bridge'], $details['mtu'], $details['privateIP']]);
+                    }
+
+                    logModuleCall('proxmox_custom', __FUNCTION__, 'Using preferred MAC address', [
+                        'macAddress' => $preferredPoolMac,
+                        'publicIP' => $details['ip'],
+                        'bridge' => $details['bridge'],
+                        'mtu' => $details['mtu'],
+                        'privateIP' => $details['privateIP'],
+                    ], null);
+
+                    return [$preferredPoolMac, $details['ip'], $details['bridge'], $details['mtu'], $details['privateIP']];
+                }
+            }
+
+            if ($strictPreferredMac) {
+                throw new Exception("Preferred MAC {$preferredPoolMac} is already in use on the cluster.");
+            }
+        } elseif ($strictPreferredMac) {
+            throw new Exception("Preferred MAC {$preferredMac} is not present in the assigned MAC pool.");
+        }
+    }
+
+    foreach ($macPool as $mac => $details) {
+        if (!isset($usedMacLookup[strtolower($mac)])) {
+            $candidateIP = strtolower(trim((string) $details['ip']));
+            if ($candidateIP !== '' && isset($usedIPLookup[$candidateIP])) {
+                continue;
+            }
+
+            if (!empty($serviceId) && $candidateIP !== '') {
+                proxmox_custom_reserveNetwork($serviceId, [$mac, $details['ip'], $details['bridge'], $details['mtu'], $details['privateIP']]);
+            }
+
+            logModuleCall('proxmox_custom', __FUNCTION__, 'Found available MAC address', [
+                'macAddress' => $mac,
+                'publicIP' => $details['ip'],
+                'bridge' => $details['bridge'],
+                'mtu' => $details['mtu'],
+                'privateIP' => $details['privateIP'],
+            ], null);
+
+            return [$mac, $details['ip'], $details['bridge'], $details['mtu'], $details['privateIP']];
+        }
+    }
+
+    throw new Exception('No available MAC addresses in the pool.');
+}
+
+
+function proxmox_custom_StartLocked(array $params)
+{
+    try {
+        $serverHostname = $params['serverhostname'];
+        $apiTokenID     = $params['serverusername'];
+        $apiTokenSecret = $params['serverpassword'];
+        $nodeConfigured = $params['configoption2'];
+        $serviceId      = $params['serviceid'];
+        $vmid = proxmox_custom_getVMID($serviceId);
+        $node = proxmox_custom_resolveVMNode($serverHostname, $apiTokenID, $apiTokenSecret, $vmid, $nodeConfigured);
+        proxmox_custom_startVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
+        return 'success';
+    } catch (Exception $e) {
+        return 'Error: ' . $e->getMessage();
+    }
+}
+
+
+function proxmox_custom_StopLocked(array $params)
+{
+    try {
+        $serverHostname = $params['serverhostname'];
+        $apiTokenID     = $params['serverusername'];
+        $apiTokenSecret = $params['serverpassword'];
+        $nodeConfigured = $params['configoption2'];
+        $serviceId      = $params['serviceid'];
+        $vmid = proxmox_custom_getVMID($serviceId);
+        $node = proxmox_custom_resolveVMNode($serverHostname, $apiTokenID, $apiTokenSecret, $vmid, $nodeConfigured);
+        proxmox_custom_stopVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
+        return 'success';
+    } catch (Exception $e) {
+        return 'Error: ' . $e->getMessage();
+    }
+}
+
+
+function proxmox_custom_RebootLocked(array $params)
 {
     try {
         $serverHostname = $params['serverhostname'];
@@ -2700,211 +1202,8 @@ function proxmox_custom_Reboot(array $params)
     }
 }
 
-function proxmox_custom_rebootVM($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid)
-{
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/status/reboot";
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Rebooting VM', ['URL' => $url, 'vmid' => $vmid], null);
 
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_POST           => true,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response = curl_exec($ch);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Reboot VM Response', ['Response' => $response, 'cURL Error' => $curlError], null);
-
-    if ($response === false) {
-        throw new Exception('Reboot VM failed: ' . $curlError);
-    }
-    $data = json_decode($response, true);
-    if (isset($data['errors']) && !empty($data['errors'])) {
-        throw new Exception('Reboot VM failed: ' . json_encode($data['errors']));
-    }
-
-    if (isset($data['data'])) {
-        $upid = $data['data'];
-        proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
-    }
-    
-    logModuleCall('proxmox_custom', __FUNCTION__, 'Reboot VM Success', ['vmid' => $vmid], null);
-    return true;
-}
-
-function proxmox_custom_Console(array $params)
-{
-    try {
-        $serverHostname = $params['serverhostname'];
-        $apiTokenID     = $params['serverusername'];
-        $apiTokenSecret = $params['serverpassword'];
-        $nodeConfigured = $params['configoption2'];
-        $serviceId      = $params['serviceid'];
-        $vmid           = proxmox_custom_getVMID($serviceId);
-        $node           = proxmox_custom_resolveVMNode($serverHostname, $apiTokenID, $apiTokenSecret, $vmid, $nodeConfigured);
-        $userId         = $params['userid'];
-
-        // Build clean console URL (Proxmox JS handles VNC connection internally)
-        $consoleUrl = "https://{$serverHostname}/?console=kvm&novnc=1&vmid={$vmid}"
-            . "&vmname=vm{$vmid}&node={$node}&resize=off&cmd=";
-
-        // Get auth ticket server-side (for PVEAuthCookie)
-        $proxmoxUserID = 'client' . $userId . '@pve';
-        $pvePassword = proxmox_custom_getPVEPassword($serviceId);
-
-        if (empty($pvePassword)) {
-            $pvePassword = bin2hex(random_bytes(16));
-            proxmox_custom_savePVEPassword($serviceId, $pvePassword);
-        }
-
-        try {
-            proxmox_custom_changeUserPassword($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $pvePassword);
-        } catch (Exception $e) {
-            logModuleCall('proxmox_custom', __FUNCTION__, 'Password sync failed (non-fatal)', $e->getMessage(), null);
-        }
-
-        $authData = proxmox_custom_getAuthTicket($serverHostname, $proxmoxUserID, $pvePassword);
-        $authTicket = $authData['ticket'];
-
-        // Redirect through helper page to set PVEAuthCookie on Proxmox domain
-        $hashData = json_encode(['ticket' => $authTicket, 'url' => $consoleUrl]);
-        $loginUrl = "https://{$serverHostname}/consolevnc/console-login.html#" . rawurlencode($hashData);
-        header("Location: {$loginUrl}");
-        die();
-
-    } catch (Exception $e) {
-        logModuleCall('proxmox_custom', __FUNCTION__, ['serviceid' => $serviceId], $e->getMessage(), $e->getTraceAsString());
-        return 'Error: ' . $e->getMessage();
-    }
-}
-
-/**
- * Gets a PVE authentication ticket (PVEAuthCookie) using username/password.
- */
-function proxmox_custom_getAuthTicket($hostname, $username, $password)
-{
-    $url = "https://{$hostname}/api2/json/access/ticket";
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => http_build_query(['username' => $username, 'password' => $password]),
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => ['Content-Type: application/x-www-form-urlencoded'],
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($response === false) {
-        throw new Exception('Auth ticket request failed: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-
-    if ($httpCode >= 200 && $httpCode < 300 && isset($data['data']['ticket'])) {
-        return $data['data'];
-    } else {
-        throw new Exception('Failed to get PVE auth ticket. HTTP ' . $httpCode);
-    }
-}
-
-/**
- * Gets a VNC proxy ticket and port for websocket connection.
- */
-function proxmox_custom_getVNCTicket($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid)
-{
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/vncproxy";
-
-    $headers = [
-        "Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}",
-        'Content-Type: application/x-www-form-urlencoded',
-    ];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => http_build_query(['websocket' => 1]),
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($response === false) {
-        throw new Exception('VNC proxy request failed: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-
-    if ($httpCode >= 200 && $httpCode < 300 && isset($data['data']['ticket'])) {
-        return $data['data'];
-    } else {
-        $errorDetails = $response ?: 'No response from server.';
-        throw new Exception('Failed to get VNC ticket. API Response: ' . $errorDetails);
-    }
-}
-
-/**
- * Gets a VNC proxy ticket using a PVE auth ticket (not API token).
- * This ensures the VNC ticket is tied to the same user as the websocket auth.
- */
-function proxmox_custom_getVNCTicketWithAuth($hostname, $pveTicket, $csrfToken, $node, $vmid)
-{
-    $url = "https://{$hostname}/api2/json/nodes/{$node}/qemu/{$vmid}/vncproxy";
-
-    $headers = [
-        "Cookie: PVEAuthCookie={$pveTicket}",
-        "CSRFPreventionToken: {$csrfToken}",
-        'Content-Type: application/x-www-form-urlencoded',
-    ];
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => http_build_query(['websocket' => 1]),
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_HTTPHEADER     => $headers,
-    ]);
-
-    $response  = curl_exec($ch);
-    $curlError = curl_error($ch);
-    $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    logModuleCall('proxmox_custom', __FUNCTION__, ['node' => $node, 'vmid' => $vmid, 'httpCode' => $httpCode], $response, $curlError);
-
-    if ($response === false) {
-        throw new Exception('VNC proxy request failed: ' . $curlError);
-    }
-
-    $data = json_decode($response, true);
-
-    if ($httpCode >= 200 && $httpCode < 300 && isset($data['data']['ticket'])) {
-        return $data['data'];
-    } else {
-        $errorDetails = $response ?: 'No response from server.';
-        throw new Exception('Failed to get VNC ticket. API Response: ' . $errorDetails);
-    }
-}
-
-function proxmox_custom_Reinstall(array $params)
+function proxmox_custom_ReinstallLocked(array $params)
 {
     try {
         $serviceId = $params['serviceid'];
@@ -2938,17 +1237,40 @@ function proxmox_custom_Reinstall(array $params)
 
         logModuleCall('proxmox_custom', __FUNCTION__, 'Captured current network identity for reinstall', ['serviceId' => $serviceId, 'preferredMac' => $preferredMac, 'preferredIP' => $preferredIP], null);
 
-        $terminateResult = proxmox_custom_TerminateAccount($params);
+        proxmox_custom_ensureProvisioningTable();
+        $resources = proxmox_custom_validateResources($params);
+        $existingAttempt = Capsule::table('mod_proxmox_provisioning')->where('service_id', $serviceId)->first();
+        if ($existingAttempt && !in_array($existingAttempt->stage, ['complete', 'reinstall-pending'], true)) {
+            throw new Exception('An incomplete provisioning attempt requires recovery before another reinstall.');
+        }
+        // Save reservation metadata before deletion, under the same service lock.
+        Capsule::table('mod_proxmox_provisioning')->updateOrInsert(['service_id' => $serviceId], [
+            'server_id' => (int) $params['serverid'], 'vmid' => (int) $vmid, 'template_id' => $resources['template'],
+            'marker' => 'whmcs:' . $serviceId . ':' . bin2hex(random_bytes(24)), 'stage' => 'reinstall-pending',
+            'previous_description' => $vmConfig['description'] ?? '', 'network' => null,
+        ]);
+        try {
+            proxmox_custom_preflight($params, $preferredMac, $preferredIP, $vmid);
+        } catch (Throwable $e) {
+            // No destructive API was called: restore the prior recovery metadata.
+            if ($existingAttempt) { Capsule::table('mod_proxmox_provisioning')->where('service_id', $serviceId)->update((array) $existingAttempt); }
+            else { Capsule::table('mod_proxmox_provisioning')->where('service_id', $serviceId)->delete(); }
+            throw $e;
+        }
+        proxmox_custom_setLastReinstallTime($serviceId, $currentTime);
+        $params['__reinstall'] = true;
+        $terminateResult = proxmox_custom_TerminateAccountLocked($params);
         if ($terminateResult !== 'success') {
             throw new Exception('Failed to terminate the existing VM: ' . $terminateResult);
         }
+        Capsule::table('mod_proxmox_provisioning')->where('service_id', $serviceId)->update(['stage' => 'reserved', 'previous_description' => null]);
 
         $createParams = $params;
         $createParams['__preferredMac'] = $preferredMac;
         $createParams['__preferredIP'] = $preferredIP;
         $createParams['__strictPreferredMac'] = true;
 
-        $createResult = proxmox_custom_CreateAccount($createParams);
+        $createResult = proxmox_custom_CreateAccountLocked($createParams);
         if ($createResult !== 'success') {
             throw new Exception('Failed to create the new VM: ' . $createResult);
         }
@@ -2957,75 +1279,40 @@ function proxmox_custom_Reinstall(array $params)
         return 'success';
 
     } catch (Exception $e) {
-        logModuleCall('proxmox_custom', __FUNCTION__, ['serviceid' => $serviceId], $e->getMessage(), $e->getTraceAsString());
+        logModuleCall('proxmox_custom', __FUNCTION__, ['serviceid' => $serviceId], $e->getMessage(), null);
         return 'Error: ' . $e->getMessage();
     }
 }
 
-function proxmox_custom_getLastReinstallTime($serviceId)
+
+function proxmox_custom_serviceField($serviceId, $name)
 {
-    $field = Capsule::table('tblcustomfields')->where('type', 'product')->where('fieldname', 'Last Reinstall Time')->first();
-    if (!$field) {
-        return null;
-    }
-    $value = Capsule::table('tblcustomfieldsvalues')->where('fieldid', $field->id)->where('relid', $serviceId)->first();
-    if ($value && !empty($value->value)) {
-        return (int)$value->value;
+    $service = Capsule::table('tblhosting')->where('id', (int) $serviceId)->first();
+    if (!$service) { throw new RuntimeException('Service does not exist.'); }
+    foreach ([(int) $service->packageid, 0] as $productId) {
+        $fields = Capsule::table('tblcustomfields')->where('type', 'product')->where('relid', $productId)->where('fieldname', $name)->get();
+        if (count($fields) > 1) { throw new RuntimeException('Duplicate module custom fields require administrator review.'); }
+        if (count($fields) === 1) { return $fields[0]; }
     }
     return null;
 }
 
-function proxmox_custom_setLastReinstallTime($serviceId, $timestamp)
+
+function proxmox_custom_writeServiceField($serviceId, $name, $value)
 {
-    $field = Capsule::table('tblcustomfields')->where('type', 'product')->where('fieldname', 'Last Reinstall Time')->first();
-    if (!$field) {
-        $fieldId = Capsule::table('tblcustomfields')->insertGetId(['type' => 'product', 'relid' => 0, 'fieldname' => 'Last Reinstall Time', 'fieldtype' => 'text', 'description' => 'Stores the timestamp of the last reinstallation', 'required' => '0', 'showorder' => '0', 'showinvoice' => '0', 'adminonly' => '1',]);
-    } else {
-        $fieldId = $field->id;
-    }
-    Capsule::table('tblcustomfieldsvalues')->updateOrInsert(['fieldid' => $fieldId, 'relid' => $serviceId], ['value' => $timestamp]);
+    $service = Capsule::table('tblhosting')->where('id', (int) $serviceId)->first();
+    if (!$service) { throw new RuntimeException('Service does not exist.'); }
+    // Field definitions are shared by services. Serialize creation across service locks.
+    proxmox_custom_withLock('custom-field:' . $name, function () use ($serviceId, $service, $name, $value) {
+        $field = proxmox_custom_serviceField($serviceId, $name);
+        if ($field && !(int) $field->adminonly) { throw new RuntimeException($name . ' must be an administrator-only custom field.'); }
+        if ($field) { $fieldId = $field->id; }
+        else {
+            $fieldId = Capsule::table('tblcustomfields')->insertGetId(['type' => 'product', 'relid' => (int) $service->packageid,
+                'fieldname' => $name, 'fieldtype' => 'text', 'description' => 'Managed by Proxmox module',
+                'required' => '0', 'showorder' => '0', 'showinvoice' => '0', 'adminonly' => '1']);
+        }
+        Capsule::table('tblcustomfieldsvalues')->updateOrInsert(['fieldid' => $fieldId, 'relid' => (int) $serviceId], ['value' => $value]);
+    });
 }
-/**
- * Resolve the current node of a VM from the cluster view.
- * Falls back to the configured node if it cannot be resolved.
- */
-function proxmox_custom_resolveVMNode($hostname, $apiTokenID, $apiTokenSecret, $vmid, $fallbackNode = null)
-{
-    $url = "https://{$hostname}/api2/json/cluster/resources?type=vm";
-    $headers = ["Authorization: PVEAPIToken={$apiTokenID}={$apiTokenSecret}"];
-
-    try {
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_SSL_VERIFYPEER => false,
-            CURLOPT_SSL_VERIFYHOST => false,
-            CURLOPT_HTTPHEADER     => $headers,
-        ]);
-
-        $response  = curl_exec($ch);
-        $curlError = curl_error($ch);
-        $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-
-        if ($response === false) {
-            throw new Exception('Resolve node failed: ' . $curlError);
-        }
-
-        $data = json_decode($response, true);
-        if ($httpCode >= 200 && $httpCode < 300 && isset($data['data'])) {
-            foreach ($data['data'] as $resource) {
-                if (isset($resource['vmid']) && (int)$resource['vmid'] === (int)$vmid && !empty($resource['node'])) {
-                    return $resource['node'];
-                }
-            }
-        } else {
-            throw new Exception('Resolve node failed: Invalid response');
-        }
-    } catch (Exception $e) {
-        // Log but keep going with the fallback node so actions still work.
-        logModuleCall('proxmox_custom', __FUNCTION__, ['vmid' => $vmid, 'fallback' => $fallbackNode], $e->getMessage(), null);
-    }
-
-    return $fallbackNode;
 }
