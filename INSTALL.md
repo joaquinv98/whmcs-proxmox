@@ -1,6 +1,6 @@
-# Install and migrate 1.4.0-rc1
+# Install and migrate 1.4.0
 
-This candidate requires a reviewed cutover. Validate the licensed WHMCS version and actual theme in staging before replacing production.
+This release requires a reviewed cutover. Validate the licensed WHMCS version and actual theme in staging before replacing production.
 
 ## Requirements
 

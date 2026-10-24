@@ -1,6 +1,6 @@
 # Proxmox provisioning for WHMCS
 
-**1.4.0-rc1 — security and WHMCS 9 compatibility update.** Based on v1.3.0.
+**1.4.0 — security, lifecycle and WHMCS 9 compatibility update.** Based on v1.3.0.
 
 The module provisions QEMU VPSs from templates, reserves MAC/IP identities, applies firewall/resource limits and exposes start/stop/reboot/reinstall through WHMCS. Its optional standalone gateway supplies noVNC without disclosing a Proxmox account password, API token or general PVE session.
 
