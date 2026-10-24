@@ -12,6 +12,10 @@ Module RAM values are MB and network values are Mbps. Paid configurable override
 
 The installed hook validates product update, final checkout and upgrade requests using the same minimum resource validator. It does not reserve a network or call PVE during checkout. Selected numeric option IDs are resolved against the product's configured option group. Product upgrades with different option groups require valid target selections and fail closed if absent. Verify both configurable-option upgrades and package upgrades on the deployed WHMCS version/order-form theme before release. Official hook contracts: https://developers.whmcs.com/hooks-reference/shopping-cart/ and hook activation: https://developers.whmcs.com/hooks/module-hooks/ .
 
+## Start at boot
+
+The module owns the VM `onboot` flag and derives it from the WHMCS service status, never from the current power state: Create, Reinstall and Unsuspend set it to 1, Suspend sets it to 0, Terminate removes the VM. Create sets it only after the firewall, IP filter, isolation and rate limit are applied and the VM has started, so a failed or partial provision never boots with its node. Suspend clears it as its last step, so a failed suspension leaves the still-active service with start at boot. Templates do not need `onboot`; a template value is overwritten when the clone is configured. Services provisioned by earlier versions keep the template value until their next Create, Reinstall, Suspend or Unsuspend.
+
 ## Failure and recovery
 
 Each service action holds a MySQL advisory lock; allocation also uses one database-wide pool lock, with a 10-second bounded wait. Selection, inventory, and persistence of the MAC/IP reservation are covered by the pool lock. This deliberately serializes allocations across overlapping server pools; at much larger scale use explicit unique network reservation constraints with a pool model. MySQL connection loss releases its advisory locks, so do not introduce automatic DB reconnect during an active operation.

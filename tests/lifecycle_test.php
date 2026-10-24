@@ -68,7 +68,11 @@ loadFunctions(__DIR__.'/../proxmox_custom.php',[
  'proxmox_custom_getAvailableMAC','proxmox_custom_getAvailableMACLocked','proxmox_custom_getUsedMACs',
  'proxmox_custom_getUsedServiceIPs','proxmox_custom_reserveServiceIP','proxmox_custom_extractMACFromNetValue','proxmox_custom_extractPrimaryMAC',
  'proxmox_custom_configureVM','proxmox_custom_resizeDisk','proxmox_custom_cloneVM',
+ 'proxmox_custom_setOnBoot','proxmox_custom_SuspendAccountLocked','proxmox_custom_UnsuspendAccountLocked',
 ]);
+loadFunctions(__DIR__.'/../api.php',['proxmox_custom_vmPath']);
+function proxmox_custom_userExists(...$args) {return !empty($GLOBALS['aclFailure']);}
+function proxmox_custom_removePermissions(...$args) {if(!empty($GLOBALS['aclFailure']))throw new \Exception('ACL failure');}
 function logModuleCall(...$args) {}
 function proxmox_custom_requireClientAction(...$args) {}
 function proxmox_custom_assertVmOwnership(...$args) {}
@@ -119,7 +123,7 @@ function resetState() {
     Capsule::$tables=['tblservers'=>[['id'=>1,'assignedips'=>"02:00:00:00:00:01=203.0.113.1;vlan10,1500,10.0.0.1\n02:00:00:00:00:02=203.0.113.2;vlan10,1500,10.0.0.2"]],
         'tblhosting'=>[['id'=>101,'dedicatedip'=>'','domainstatus'=>'Pending'],['id'=>102,'dedicatedip'=>'','domainstatus'=>'Pending']], 'mod_proxmox_provisioning'=>[]];
     foreach(['calls','vms','locks'] as $k)$GLOBALS[$k]=[];
-    foreach(['started','stopped','deleted','cooldown','speedFailure','firewallFailure','ipFailure','isolationFailure','cloneTimeout','ignoreResize','yieldLock','partialAudit'] as $k)$GLOBALS[$k]=0;
+    foreach(['started','stopped','deleted','cooldown','speedFailure','firewallFailure','ipFailure','isolationFailure','cloneTimeout','ignoreResize','yieldLock','partialAudit','aclFailure'] as $k)$GLOBALS[$k]=0;
     $GLOBALS['failPath']='';
 }
 function params($id=101) {return ['serviceid'=>$id,'serverid'=>1,'userid'=>7,'serverhostname'=>'host','serverusername'=>'id','serverpassword'=>'secret','password'=>'guest',
@@ -174,5 +178,23 @@ check(count(proxmox_custom_validateCartItem(['pid'=>1]))===1,'cart missing resou
 check(proxmox_custom_validateCartItem(['pid'=>999])===[],'unrelated cart products unaffected');
 resetState();Capsule::$tables['mod_proxmox_provisioning'][]=['service_id'=>101,'stage'=>'configuring'];
 check(str_starts_with(proxmox_custom_serviceAction(params(),'Start'),'Error: Provisioning is incomplete'),'manual start cannot bypass failed provisioning');
+// Start-at-boot follows the WHMCS status: on for active services, off while suspended.
+foreach(['firewallFailure','isolationFailure','ipFailure','speedFailure'] as $failure){resetState();$GLOBALS[$failure]=1;proxmox_custom_CreateAccount(params());
+ check(($GLOBALS['vms'][101]['onboot']??0)!==1,$failure.' leaves an unprotected clone without start at boot');}
+resetState();$GLOBALS['vms'][101]=['status'=>'running','onboot'=>1];$GLOBALS['aclFailure']=1;
+check(str_starts_with(proxmox_custom_SuspendAccountLocked(params()),'Error:')&&$GLOBALS['vms'][101]['onboot']===1,'failed suspend keeps start at boot of the still active service');$GLOBALS['aclFailure']=0;
+resetState();check(proxmox_custom_CreateAccount(params())==='success'&&$GLOBALS['vms'][101]['onboot']===1,'create sets start at boot');
+resetState();$GLOBALS['vms'][101]=['net0'=>'virtio=02:00:00:00:00:01,bridge=vlan10','scsi0'=>'local:old,size=20G','onboot'=>0];
+check(proxmox_custom_ReinstallLocked(params())==='success'&&$GLOBALS['vms'][101]['onboot']===1,'reinstall sets start at boot');
+resetState();$GLOBALS['vms'][101]=['status'=>'running','onboot'=>1];
+check(proxmox_custom_SuspendAccountLocked(params())==='success'&&$GLOBALS['stopped']===1&&$GLOBALS['vms'][101]['onboot']===0,'suspend stops and clears start at boot');
+resetState();$GLOBALS['vms'][101]=['status'=>'stopped','onboot'=>1];
+check(proxmox_custom_SuspendAccountLocked(params())==='success'&&$GLOBALS['stopped']===0&&$GLOBALS['vms'][101]['onboot']===0,'suspend of a stopped VM still clears start at boot');
+resetState();$GLOBALS['vms'][101]=['status'=>'stopped','onboot'=>0];
+check(proxmox_custom_UnsuspendAccountLocked(params())==='success'&&$GLOBALS['started']===1&&$GLOBALS['vms'][101]['onboot']===1,'unsuspend starts and sets start at boot');
+resetState();$GLOBALS['vms'][101]=['status'=>'running','onboot'=>0];
+check(proxmox_custom_UnsuspendAccountLocked(params())==='success'&&$GLOBALS['started']===0&&$GLOBALS['vms'][101]['onboot']===1,'unsuspend retry on a running VM only sets start at boot');
+resetState();$GLOBALS['vms'][101]=['status'=>'running','onboot'=>1];$GLOBALS['failPath']='/nodes/node1/qemu/101/config';
+check(str_starts_with(proxmox_custom_SuspendAccountLocked(params()),'Error:'),'suspend reports a start-at-boot failure for retry');
 echo "{$checks} checks passed\n";
 }

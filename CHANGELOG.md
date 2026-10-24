@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Start at boot follows the WHMCS service status: Create, Reinstall and Unsuspend set `onboot=1` once the VM is fully protected and running, Suspend sets `onboot=0` as its last step. An active service powered off by its owner still starts with its node; a suspended one stays off after a node reboot. Suspend and Unsuspend skip the stop/start when the VM is already in the target state, so queued retries complete.
+
 ## 1.4.0-rc1
 
 Security, lifecycle and WHMCS 9 compatibility changes based on v1.3.0.

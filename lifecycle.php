@@ -230,6 +230,8 @@ function proxmox_custom_CreateAccountLocked(array $params)
         proxmox_custom_setNetworkSpeed($h, $id, $secret, $node, $vmid, $resources['rate']);
         proxmox_custom_updateServiceDetails($serviceId, $params['userid'], $publicIP, proxmox_custom_GetOption($params, 'HostnameSuffix', '.vps.example.com'));
         proxmox_custom_startVM($h, $id, $secret, $node, $vmid);
+        // Only a fully protected, running VM boots with its node (Create, owned retries, Reinstall).
+        proxmox_custom_setOnBoot($h, $id, $secret, $node, $vmid, true);
         Capsule::table('mod_proxmox_provisioning')->where('service_id', $serviceId)->update(['stage' => 'complete']);
         return 'success';
     } catch (Throwable $e) {

@@ -534,6 +534,18 @@ function proxmox_custom_startVM($hostname, $apiTokenID, $apiTokenSecret, $node, 
     return proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
 }
 
+/**
+ * Start-at-boot follows the WHMCS service status, not the VM power state: active services boot
+ * with their node (even if the client powered the VM off), suspended ones stay off.
+ */
+function proxmox_custom_setOnBoot($hostname, $apiTokenID, $apiTokenSecret, $node, $vmid, $enabled)
+{
+    $upid = proxmox_custom_apiRequest($hostname, $apiTokenID, $apiTokenSecret, 'PUT', proxmox_custom_vmPath($node, $vmid) . '/config', ['onboot' => $enabled ? 1 : 0]);
+    if (is_string($upid) && strpos($upid, 'UPID:') === 0) {
+        proxmox_custom_waitForTaskCompletion($hostname, $apiTokenID, $apiTokenSecret, $node, $upid);
+    }
+}
+
 function proxmox_custom_saveDedicatedIP($serviceId, $publicIP)
 {
     logModuleCall('proxmox_custom', __FUNCTION__, 'Saving Dedicated IP', ['serviceId' => $serviceId, 'publicIP' => $publicIP], null);
@@ -880,13 +892,18 @@ function proxmox_custom_SuspendAccountLocked(array $params)
     $proxmoxUserID = 'client' . $userId . '@pve';
 
     try {
-        // This function now waits for the task to complete
-        proxmox_custom_stopVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
+        // Idempotent so a queued retry can finish: stop only if needed.
+        if (proxmox_custom_getVMStatus($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid) !== 'stopped') {
+            proxmox_custom_stopVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
+        }
 
         $path = "/vms/{$vmid}";
         if (proxmox_custom_userExists($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID)) {
             proxmox_custom_removePermissions($serverHostname, $apiTokenID, $apiTokenSecret, $proxmoxUserID, $path, $roleid);
         }
+
+        // Last step: until Suspend fully succeeds the service is still Active and keeps start at boot.
+        proxmox_custom_setOnBoot($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid, false);
 
         return 'success';
     } catch (Exception $e) {
@@ -914,8 +931,11 @@ function proxmox_custom_UnsuspendAccountLocked(array $params)
         $path   = "/vms/{$vmid}";
         $roleid = 'PVEVMUser';
 
-        // This function now waits for the task to complete
-        proxmox_custom_startVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
+        // Idempotent so a queued retry can finish: start only if needed, then boot with the node again.
+        if (proxmox_custom_getVMStatus($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid) !== 'running') {
+            proxmox_custom_startVM($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid);
+        }
+        proxmox_custom_setOnBoot($serverHostname, $apiTokenID, $apiTokenSecret, $node, $vmid, true);
 
         return 'success';
     } catch (Exception $e) {
